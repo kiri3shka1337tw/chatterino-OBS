@@ -624,7 +624,7 @@ EXPORT bool obs_module_load(void) {
     registered=true; stopping=false;
     add_event(frontend_event,NULL);
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.10: native dock container registered.");
+    log_message("0.1.13: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
