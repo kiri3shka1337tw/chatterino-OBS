@@ -267,7 +267,8 @@ static void layout(void) {
     MoveWindow(viewport,0,top,w>0?w:1,h>top?h-top:1,TRUE);
     if(IsWindow(toggle_button)) {
         ShowWindow(toggle_button,compact?SW_SHOWNOACTIVATE:SW_HIDE);
-        if(compact) SetWindowPos(toggle_button,HWND_TOP,w>30?w-28:2,2,24,22,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        /* Keep the toggle clear of the chat's own title-bar buttons. */
+        if(compact) SetWindowPos(toggle_button,HWND_TOP,w>24?(w-24)/3:0,2,24,22,SWP_NOACTIVATE|SWP_SHOWWINDOW);
     }
     fit_chat();
     queue_chat_redraw();
@@ -325,7 +326,8 @@ static bool dock_window(const struct match *m) {
     if(!GetWindowPlacement(w,&original_placement)) return false;
     if(IsIconic(w)||IsZoomed(w)) ShowWindowAsync(w,SW_RESTORE);
     SetLastError(0);
-    LONG_PTR style=(original_style & ~(WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MINIMIZE|WS_MAXIMIZE)) | WS_CHILD;
+    /* Keep WS_BORDER and WS_THICKFRAME so Qt subtracts the same side margins as Chatterino+'s WM_NCCALCSIZE. */
+    LONG_PTR style=(original_style & ~(WS_POPUP|WS_DLGFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MINIMIZE|WS_MAXIMIZE)) | WS_CHILD;
     LONG_PTR old=SetWindowLongPtrW(w,GWL_STYLE,style);
     if(!old && GetLastError()) { status_error(L"Не удалось изменить стиль окна",GetLastError()); return false; }
     SetLastError(0);
@@ -624,7 +626,7 @@ EXPORT bool obs_module_load(void) {
     registered=true; stopping=false;
     add_event(frontend_event,NULL);
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.13: native dock container registered.");
+    log_message("0.1.14: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
