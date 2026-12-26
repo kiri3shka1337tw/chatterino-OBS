@@ -1,0 +1,599 @@
+/*
+ * Chatterino+ Dock for OBS Studio 33.0.x (Windows x64).
+ * Copyright (C) 2026 kiri3shka1337
+ * Author: kiri3shka1337
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Uses the public OBS dock API and Qt's public QWindow::fromWinId and
+ * QWidget::createWindowContainer factories. Resolves exact exports at runtime
+ * to avoid deploying another Qt runtime. No foreign object layout assumptions.
+ */
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <wchar.h>
+
+#define EXPORT __declspec(dllexport)
+#define ID_DOCK "chatterino-plus-dock.v1"
+#define ID_ATTACH 101
+#define ID_PICK 102
+#define ID_DETACH 103
+#define ID_TOGGLE 104
+#define ID_TIMER 1
+#define ID_REDRAW 2
+#define DOCK_MIN_WIDTH 420
+#define CHAT_MIN_WIDTH 200
+#define CHAT_MIN_HEIGHT 150
+#define PATH_CAP 32768
+#define EVENT_EXIT 17
+#define EVENT_FINISHED_LOADING 26
+#define OBS_33_0_3 ((33u << 24) | 3u)
+#define MSG_POLL (WM_APP + 1)
+
+typedef void (*event_cb)(int,void *);
+typedef void *(*get_main_handle_fn)(void);
+typedef bool (*add_dock_fn)(const char*,const char*,void*);
+typedef void (*remove_dock_fn)(const char*);
+typedef void (*callback_fn)(event_cb,void*);
+typedef uint32_t (*get_version_fn)(void);
+typedef char *(*config_path_fn)(void*,const char*);
+typedef void (*free_fn)(void*);
+typedef void (*log_fn)(int,const char*,...);
+typedef void *(*foreign_window_fn)(uintptr_t);
+typedef void *(*container_fn)(void*,void*,int);
+typedef uintptr_t (*widget_winid_fn)(void*);
+typedef void (*minimum_size_fn)(void*,int,int);
+typedef void (*delete_later_fn)(void*);
+
+static HINSTANCE instance;
+static void *module_ptr;
+static add_dock_fn add_dock;
+static remove_dock_fn remove_dock;
+static callback_fn add_event, remove_event;
+static config_path_fn get_config_path;
+static free_fn obs_free;
+static log_fn obs_log;
+static foreign_window_fn foreign_window;
+static container_fn create_container;
+static widget_winid_fn widget_winid;
+static minimum_size_fn minimum_size;
+static delete_later_fn delete_later;
+static HWND host, viewport, attach_button, pick_button, detach_button, status_label, toggle_button, embedded;
+static WNDPROC viewport_proc_original;
+static LONG_PTR original_style, original_exstyle;
+static HWND original_parent;
+static WINDOWPLACEMENT original_placement;
+static wchar_t exe_path[PATH_CAP], config_file[PATH_CAP];
+static DWORD embedded_pid;
+static ULONGLONG wait_until;
+static ULONGLONG retry_after;
+static ULONGLONG check_until;
+static bool auto_connect, registered, stopping, attempted_start, compact_mode, obs_exiting;
+
+static void log_message(const char *s) { if(obs_log) obs_log(300,"[Chatterino+ Dock] %s",s); }
+static void set_status(const wchar_t *s) { if(IsWindow(status_label)) SetWindowTextW(status_label,s); }
+static void status_error(const wchar_t *s, DWORD code) {
+    wchar_t buffer[256]; swprintf(buffer,256,L"%ls (%lu)",s,(unsigned long)code);
+    set_status(buffer);
+}
+static bool chat_name(const wchar_t *name) {
+    return !_wcsicmp(name,L"chatterino.exe") || !_wcsicmp(name,L"chatterino+.exe") ||
+           !_wcsicmp(name,L"chatterinoplus.exe") || !_wcsicmp(name,L"chatterino-plus.exe");
+}
+static bool valid_file(const wchar_t *s) {
+    if(!s[0] || s[1]!=L':' || s[2]!=L'\\' || !chat_name(wcsrchr(s,L'\\')+1)) return false;
+    DWORD a=GetFileAttributesW(s);
+    return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY);
+}
+static bool installed_path(wchar_t *out) {
+    wchar_t local[MAX_PATH];
+    if(FAILED(SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,SHGFP_TYPE_CURRENT,local))) return false;
+    swprintf(out,PATH_CAP,L"%ls\\Programs\\Chatterino by Rish\\chatterino.exe",local);
+    return valid_file(out);
+}
+static bool contains_i(const wchar_t *hay,const wchar_t *needle) {
+    size_t n=wcslen(needle);
+    for(;*hay;hay++) if(_wcsnicmp(hay,needle,n)==0) return true;
+    return false;
+}
+static bool plus_path(const wchar_t *path) {
+    const wchar_t *base=wcsrchr(path,L'\\');
+    if(!base || !chat_name(base+1)) return false;
+    if(_wcsicmp(base+1,L"chatterino.exe")) return true;
+    const wchar_t *dir=base;
+    while(dir>path && dir[-1]!=L'\\') --dir;
+    return !_wcsicmp(dir,L"Chatterino by Rish\\chatterino.exe") ||
+           !_wcsicmp(dir,L"Chatterino+\\chatterino.exe") ||
+           !_wcsicmp(dir,L"ChatterinoPlus\\chatterino.exe") ||
+           !_wcsicmp(dir,L"Chatterino-Plus\\chatterino.exe") ||
+           !_wcsicmp(dir,L"Chatterino Plus\\chatterino.exe");
+}
+static bool get_process_path(DWORD pid,wchar_t *out) {
+    HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!p) return false;
+    DWORD count=PATH_CAP; BOOL ok=QueryFullProcessImageNameW(p,0,out,&count);
+    CloseHandle(p); return ok!=0;
+}
+static void save_config(void) {
+    if(!config_file[0]) return;
+    WritePrivateProfileStringW(L"Dock",L"Executable",exe_path,config_file);
+    WritePrivateProfileStringW(L"Dock",L"AutoConnect",auto_connect?L"1":L"0",config_file);
+}
+static void load_config(void) {
+    if(!get_config_path || !obs_free) return;
+    char *dir=get_config_path(module_ptr,"");
+    if(!dir) return;
+    wchar_t wide[PATH_CAP];
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,dir,-1,wide,PATH_CAP);
+    obs_free(dir);
+    if(n<=1 || n>=PATH_CAP-32) return;
+    for(wchar_t *p=wide;*p;p++) if(*p==L'/') *p=L'\\';
+    SHCreateDirectoryExW(NULL,wide,NULL);
+    swprintf(config_file,PATH_CAP,L"%ls%lsdock.ini",wide,
+      (wide[wcslen(wide)-1]==L'\\')?L"":L"\\");
+    /* Start new INI files in UTF-16LE so paths with Cyrillic survive. */
+    HANDLE ini=CreateFileW(config_file,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(ini!=INVALID_HANDLE_VALUE) { WORD bom=0xfeff; DWORD bytes; WriteFile(ini,&bom,sizeof(bom),&bytes,NULL); CloseHandle(ini); }
+    GetPrivateProfileStringW(L"Dock",L"Executable",L"",exe_path,PATH_CAP,config_file);
+    if(!valid_file(exe_path)) exe_path[0]=0;
+    auto_connect=GetPrivateProfileIntW(L"Dock",L"AutoConnect",1,config_file)!=0;
+}
+struct match { HWND hwnd; DWORD pid; uint64_t area; bool visible; };
+static BOOL CALLBACK find_window(HWND w,LPARAM data) {
+    struct match *m=(struct match*)data;
+    if(GetWindow(w,GW_OWNER) ||
+       (GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) return TRUE;
+    DWORD pid=0; GetWindowThreadProcessId(w,&pid);
+    if(!pid || pid==GetCurrentProcessId()) return TRUE;
+    bool visible=IsWindowVisible(w)!=0;
+    if(!visible && m->visible) return TRUE;
+    wchar_t klass[128], title[256];
+    if(!GetClassNameW(w,klass,128) || !contains_i(klass,L"QWindow")) return TRUE;
+    if(!visible && (!GetWindowTextW(w,title,256) || !contains_i(title,L"Chatterino"))) return TRUE;
+    RECT r; if(!GetWindowRect(w,&r)) return TRUE;
+    LONG width=r.right-r.left,height=r.bottom-r.top;
+    if(IsIconic(w)) {
+        WINDOWPLACEMENT p={sizeof(p)};
+        if(GetWindowPlacement(w,&p)) { width=p.rcNormalPosition.right-p.rcNormalPosition.left;
+          height=p.rcNormalPosition.bottom-p.rcNormalPosition.top; }
+    }
+    if(width<CHAT_MIN_WIDTH || height<CHAT_MIN_HEIGHT) return TRUE;
+    wchar_t path[PATH_CAP]; if(!get_process_path(pid,path)) return TRUE;
+    if(exe_path[0] ? _wcsicmp(exe_path,path)!=0 : !plus_path(path)) return TRUE;
+    uint64_t area=(uint64_t)width*height;
+    if((visible && !m->visible) || area>m->area) {
+        m->hwnd=w; m->pid=pid; m->area=area; m->visible=visible;
+    }
+    return TRUE;
+}
+static bool embedded_valid(void) {
+    DWORD pid=0;
+    if(!embedded || !IsWindow(embedded)) return false;
+    GetWindowThreadProcessId(embedded,&pid); return pid==embedded_pid;
+}
+static bool chat_bounds(RECT *r) {
+    /* A collapsed dock can leave less room than Qt's native frame margins. */
+    return GetClientRect(viewport,r) && r->right>=CHAT_MIN_WIDTH && r->bottom>=CHAT_MIN_HEIGHT;
+}
+static HWINEVENTHOOK move_hook, location_hook;
+static bool queue_chat_redraw(void) {
+    if(embedded_valid() && GetParent(embedded)==viewport)
+        return SetTimer(host,ID_REDRAW,100,NULL)!=0;
+    return false;
+}
+static bool redraw_chat(void) {
+    KillTimer(host,ID_REDRAW);
+    RECT v;
+    if(!embedded_valid() || GetParent(embedded)!=viewport || IsHungAppWindow(embedded)
+       || !chat_bounds(&v)) return false;
+    if(compact_mode && IsWindow(toggle_button))
+        SetWindowPos(toggle_button,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    return RedrawWindow(viewport,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN) &&
+           RedrawWindow(embedded,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
+}
+static void stop_tracking(void) {
+    if(move_hook) UnhookWinEvent(move_hook);
+    if(location_hook) UnhookWinEvent(location_hook);
+    move_hook=location_hook=NULL;
+    if(IsWindow(host)) KillTimer(host,ID_REDRAW);
+}
+static void close_embedded_chat(void) {
+    HWND w=embedded;
+    stop_tracking();
+    if(embedded_valid()) {
+        DWORD_PTR result;
+        if(IsHungAppWindow(w) || !SendMessageTimeoutW(w,WM_CLOSE,0,0,
+             SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT,1000,&result))
+            log_message("Chatterino+ did not respond to the close request; it was not force-terminated.");
+    }
+    embedded=NULL; embedded_pid=0; compact_mode=false;
+}
+static void fit_chat(void) {
+    RECT v,outer,client;
+    if(!embedded_valid() || GetParent(embedded)!=viewport || !chat_bounds(&v)
+       || IsHungAppWindow(embedded) || !GetWindowRect(embedded,&outer)
+       || !GetClientRect(embedded,&client)) return;
+    MapWindowPoints(NULL,viewport,(POINT*)&outer,2);
+    MapWindowPoints(embedded,viewport,(POINT*)&client,2);
+    if(!EqualRect(&client,&v)) {
+        LONG left=outer.left+v.left-client.left;
+        LONG top=outer.top+v.top-client.top;
+        LONG right=outer.right+v.right-client.right;
+        LONG bottom=outer.bottom+v.bottom-client.bottom;
+        SetWindowPos(embedded,NULL,left,top,right-left,bottom-top,
+                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+        queue_chat_redraw();
+    }
+}
+static void CALLBACK chat_event(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj,LONG child_id,DWORD thread,DWORD time) {
+    (void)thread; (void)time;
+    if(stopping || w!=embedded || !embedded_valid() || GetParent(w)!=viewport) return;
+    if(hook==move_hook && event==EVENT_SYSTEM_MOVESIZESTART)
+        PostMessageW(w,WM_CANCELMODE,0,0);
+    else if(hook==location_hook && obj==OBJID_WINDOW && child_id==CHILDID_SELF) {
+        fit_chat();
+        queue_chat_redraw();
+    }
+}
+static void layout(void) {
+    if(!IsWindow(host)) return;
+    RECT r; GetClientRect(host,&r);
+    bool compact=compact_mode && embedded_valid();
+    int w=r.right,h=r.bottom, by=4, top=compact?0:58;
+    int a=w>=330?96:(w-16)/3; if(a<1)a=1;
+    if(IsWindow(attach_button)) {
+        SetWindowTextW(attach_button,embedded_valid()?L"Скрыть":L"Подключить");
+        ShowWindow(attach_button,compact?SW_HIDE:SW_SHOWNOACTIVATE);
+    }
+    if(IsWindow(pick_button)) ShowWindow(pick_button,compact?SW_HIDE:SW_SHOWNOACTIVATE);
+    if(IsWindow(detach_button)) ShowWindow(detach_button,compact?SW_HIDE:SW_SHOWNOACTIVATE);
+    if(IsWindow(status_label)) ShowWindow(status_label,compact?SW_HIDE:SW_SHOWNOACTIVATE);
+    MoveWindow(attach_button,4,by,a,27,TRUE);
+    MoveWindow(pick_button,8+a,by,a,27,TRUE);
+    MoveWindow(detach_button,12+2*a,by,a,27,TRUE);
+    MoveWindow(status_label,5,35,w>10?w-10:1,20,TRUE);
+    MoveWindow(viewport,0,top,w>0?w:1,h>top?h-top:1,TRUE);
+    if(IsWindow(toggle_button)) {
+        ShowWindow(toggle_button,compact?SW_SHOWNOACTIVATE:SW_HIDE);
+        if(compact) SetWindowPos(toggle_button,HWND_TOP,w>30?w-28:2,2,24,22,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    }
+    fit_chat();
+    queue_chat_redraw();
+}
+static bool restore_external(void) {
+    HWND w=embedded;
+    if(embedded_valid()) {
+        if(IsHungAppWindow(w)) {
+            set_status(L"Чат не отвечает. Повторите отсоединение позже.");
+            return false;
+        }
+        /* Detach first, then restore original top-level style and geometry. */
+        if(GetParent(w)!=original_parent && !SetParent(w,original_parent) && GetParent(w)!=original_parent) {
+            status_error(L"Ошибка отсоединения",GetLastError());
+            return false;
+        }
+        SetWindowLongPtrW(w,GWL_STYLE,original_style);
+        SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle);
+        SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS);
+        original_placement.flags|=WPF_ASYNCWINDOWPLACEMENT;
+        SetWindowPlacement(w,&original_placement);
+        ShowWindowAsync(w,original_placement.showCmd==SW_SHOWMINIMIZED?SW_RESTORE:original_placement.showCmd);
+    }
+    stop_tracking();
+    embedded=NULL; embedded_pid=0;
+    compact_mode=false;
+    return true;
+}
+static bool responsive(HWND w) {
+    DWORD_PTR result;
+    return !IsHungAppWindow(w) && SendMessageTimeoutW(w,WM_NULL,0,0,
+        SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT,100,&result)!=0;
+}
+static bool dock_window(const struct match *m) {
+    HWND w=m->hwnd; if(!IsWindow(w)) return false;
+    if(embedded_valid()) return true;
+    DWORD pid=0;
+    GetWindowThreadProcessId(w,&pid);
+    if(!pid || pid!=m->pid) return false;
+    RECT v;
+    if(!chat_bounds(&v)) {
+        retry_after=GetTickCount64()+900;
+        set_status(L"Увеличьте панель для подключения чата");
+        return false;
+    }
+    if(!responsive(w)) {
+        retry_after=GetTickCount64()+3000;
+        set_status(L"Чат не отвечает. Повтор через 3 с.");
+        return false;
+    }
+    original_style=GetWindowLongPtrW(w,GWL_STYLE);
+    original_exstyle=GetWindowLongPtrW(w,GWL_EXSTYLE);
+    original_parent=GetParent(w);
+    original_placement.length=sizeof(original_placement);
+    if(!GetWindowPlacement(w,&original_placement)) return false;
+    if(IsIconic(w)||IsZoomed(w)) ShowWindowAsync(w,SW_RESTORE);
+    SetLastError(0);
+    LONG_PTR style=(original_style & ~(WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MINIMIZE|WS_MAXIMIZE)) | WS_CHILD;
+    LONG_PTR old=SetWindowLongPtrW(w,GWL_STYLE,style);
+    if(!old && GetLastError()) { status_error(L"Не удалось изменить стиль окна",GetLastError()); return false; }
+    SetLastError(0);
+    HWND previous=SetParent(w,viewport);
+    DWORD error=GetLastError();
+    if((!previous && error) || GetParent(w)!=viewport) {
+        SetWindowLongPtrW(w,GWL_STYLE,original_style);
+        SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        status_error(L"Не удалось встроить окно",error); return false;
+    }
+    embedded=w; embedded_pid=m->pid;
+    stop_tracking();
+    move_hook=SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZESTART,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
+    location_hook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
+    SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle & ~(WS_EX_APPWINDOW|WS_EX_TOPMOST|WS_EX_WINDOWEDGE));
+    if(!SetWindowPos(w,NULL,0,0,v.right,v.bottom,
+                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS)) {
+        DWORD code=GetLastError();
+        restore_external();
+        status_error(L"Ошибка размера окна чата",code);
+        return false;
+    }
+    ShowWindowAsync(w,SW_SHOW);
+    compact_mode=true;
+    layout();
+    /* Never persist an arbitrary process path discovered by enumeration. */
+    if(!exe_path[0]) {
+        wchar_t known[PATH_CAP], actual[PATH_CAP];
+        if(installed_path(known) && get_process_path(pid,actual) && !_wcsicmp(known,actual))
+            wcscpy(exe_path,known);
+    }
+    auto_connect=true; attempted_start=true;
+    retry_after=0; check_until=GetTickCount64()+10000;
+    save_config(); set_status(L"Chatterino+ подключён");
+    log_message("Attached chat window at dock size.");
+    return true;
+}
+static bool executable_running(void) {
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(snapshot==INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry={sizeof(entry)}; bool found=false;
+    if(Process32FirstW(snapshot,&entry)) do {
+        if(entry.th32ProcessID==GetCurrentProcessId()) continue;
+        wchar_t path[PATH_CAP];
+        if(get_process_path(entry.th32ProcessID,path) && !_wcsicmp(path,exe_path)) { found=true; break; }
+    } while(Process32NextW(snapshot,&entry));
+    CloseHandle(snapshot); return found;
+}
+static void start_executable(void) {
+    if(!valid_file(exe_path)) { set_status(L"Укажите EXE Chatterino+"); return; }
+    if(executable_running()) { wait_until=0; set_status(L"Откройте окно Chatterino+ из трея"); return; }
+    wchar_t command[PATH_CAP], working[PATH_CAP];
+    if(wcslen(exe_path)+3>=PATH_CAP) { set_status(L"Слишком длинный путь"); return; }
+    swprintf(command,PATH_CAP,L"\"%ls\"",exe_path);
+    wcscpy(working,exe_path); wchar_t *slash=wcsrchr(working,L'\\'); if(slash)*slash=0;
+    STARTUPINFOW si={sizeof(si)}; PROCESS_INFORMATION pi;
+    if(CreateProcessW(exe_path,command,NULL,NULL,FALSE,0,NULL,slash?working:NULL,&si,&pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        wait_until=GetTickCount64()+30000; set_status(L"Запускается Chatterino+…");
+    } else status_error(L"Не удалось запустить Chatterino+",GetLastError());
+}
+static void poll(void) {
+    if(stopping || !auto_connect) return;
+    if(embedded && !embedded_valid()) {
+        stop_tracking();
+        embedded=NULL; embedded_pid=0; attempted_start=true;
+        compact_mode=false;
+        layout();
+        if(GetTickCount64()<check_until) {
+            auto_connect=false; save_config();
+            log_message("Chat window lost within 10 seconds; automatic reconnect disabled.");
+            set_status(L"Окно исчезло. Автоподключение выключено");
+            return;
+        }
+        set_status(L"Ожидание окна Chatterino+");
+    }
+    if(!IsWindowVisible(host)) return;
+    if(embedded_valid()) {
+        fit_chat();
+        if(GetParent(embedded)!=viewport && restore_external()) {
+            auto_connect=false; save_config(); set_status(L"Окно отсоединено приложением"); layout();
+        }
+        else if(embedded_valid() && !IsWindowVisible(embedded) && !IsHungAppWindow(embedded))
+            ShowWindowAsync(embedded,SW_SHOWNOACTIVATE);
+        return;
+    }
+    if(GetTickCount64()<retry_after) return;
+    retry_after=0;
+    struct match m={0}; EnumWindows(find_window,(LPARAM)&m);
+    if(m.hwnd) {
+        if(!dock_window(&m) && !retry_after) { auto_connect=false; save_config(); }
+        return;
+    }
+    if(!attempted_start) {
+        attempted_start=true;
+        if(exe_path[0]) start_executable();
+        else set_status(L"Откройте чат из трея или нажмите «Подключить»");
+    } else if(wait_until && GetTickCount64()>wait_until) {
+        wait_until=0; set_status(L"Откройте чат из трея или проверьте путь");
+    }
+}
+static void pick_exe(void) {
+    wchar_t name[PATH_CAP]; wcscpy(name,exe_path);
+    OPENFILENAMEW ofn={sizeof(ofn)};
+    ofn.hwndOwner=host; ofn.lpstrFilter=L"Приложения (*.exe)\0*.exe\0\0";
+    ofn.lpstrFile=name; ofn.nMaxFile=PATH_CAP;
+    ofn.lpstrTitle=L"Выберите установленный Chatterino+";
+    ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    if(GetOpenFileNameW(&ofn)) {
+        if(!valid_file(name)) { set_status(L"Выберите chatterino.exe"); return; }
+        if(!restore_external()) return;
+        wcscpy(exe_path,name);
+        retry_after=0;
+        auto_connect=true; attempted_start=false; wait_until=0; save_config();
+        poll();
+    }
+}
+static HWND child(const wchar_t *klass,const wchar_t *label,DWORD style,int id) {
+    HWND w=CreateWindowExW(0,klass,label,WS_CHILD|WS_VISIBLE|style,0,0,0,0,host,(HMENU)(INT_PTR)id,instance,NULL);
+    if(w) SendMessageW(w,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
+    return w;
+}
+static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_COMMAND && LOWORD(wp)==ID_TOGGLE)
+        return SendMessageW(host,msg,wp,lp);
+    return CallWindowProcW(viewport_proc_original,w,msg,wp,lp);
+}
+static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    switch(msg) {
+    case WM_CREATE:
+        host=w;
+        attach_button=child(L"BUTTON",L"Подключить",BS_PUSHBUTTON,ID_ATTACH);
+        pick_button=child(L"BUTTON",L"Выбрать EXE",BS_PUSHBUTTON,ID_PICK);
+        detach_button=child(L"BUTTON",L"Отсоединить",BS_PUSHBUTTON,ID_DETACH);
+        status_label=child(L"STATIC",L"Ожидание Chatterino+",SS_LEFT|SS_NOPREFIX,0);
+        viewport=child(L"STATIC",L"",WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0);
+        if(viewport)
+            viewport_proc_original=(WNDPROC)SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc);
+        if(viewport && viewport_proc_original)
+            toggle_button=CreateWindowExW(0,L"BUTTON",L"...",WS_CHILD|BS_PUSHBUTTON,
+                0,0,0,0,viewport,(HMENU)(INT_PTR)ID_TOGGLE,instance,NULL);
+        if(toggle_button) ShowWindow(toggle_button,SW_HIDE);
+        if(!attach_button||!pick_button||!detach_button||!status_label||!viewport||!toggle_button) return -1;
+        return 0;
+    case WM_SIZE: layout(); return 0;
+    case WM_TIMER:
+        if(wp==ID_TIMER) poll();
+        else if(wp==ID_REDRAW) (void)redraw_chat();
+        return 0;
+    case WM_DPICHANGED: queue_chat_redraw(); return 0;
+    case MSG_POLL: poll(); return 0;
+    case WM_COMMAND:
+        if(HIWORD(wp)==BN_CLICKED) { switch(LOWORD(wp)) {
+        case ID_ATTACH:
+            if(embedded_valid()) { compact_mode=true; layout(); return 0; }
+            if(!valid_file(exe_path) && !installed_path(exe_path)) exe_path[0]=0;
+            auto_connect=true; attempted_start=false; wait_until=retry_after=0;
+            save_config(); poll(); return 0;
+        case ID_TOGGLE:
+            compact_mode=false; layout(); return 0;
+        case ID_PICK: pick_exe(); return 0;
+        case ID_DETACH:
+            compact_mode=false; layout();
+            if(restore_external()) {
+                auto_connect=false; save_config(); set_status(L"Chatterino+ отсоединён");
+                layout();
+            }
+            return 0;
+        } }
+        break;
+    case WM_CLOSE: ShowWindow(w,SW_HIDE); return 0;
+    case WM_DESTROY:
+        KillTimer(w,ID_TIMER);
+        if(obs_exiting) close_embedded_chat(); else restore_external();
+        if(IsWindow(viewport) && viewport_proc_original)
+            SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc_original);
+        viewport_proc_original=NULL;
+        host=NULL; return 0;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
+static void close_dock(void) {
+    stopping=true;
+    stop_tracking();
+    if(IsWindow(host)) KillTimer(host,ID_TIMER);
+    if(obs_exiting) close_embedded_chat();
+    else if(IsWindow(host)) restore_external();
+    if(registered && remove_dock) { registered=false; remove_dock(ID_DOCK); }
+    if(IsWindow(host)) DestroyWindow(host);
+}
+static void frontend_event(int event,void *unused) {
+    (void)unused;
+    if(event==EVENT_FINISHED_LOADING && IsWindow(host)) { PostMessageW(host,MSG_POLL,0,0); }
+    else if(event==EVENT_EXIT) { obs_exiting=true; close_dock(); }
+}
+EXPORT void obs_module_set_pointer(void *p) { module_ptr=p; }
+EXPORT uint32_t obs_module_ver(void) { return OBS_33_0_3; }
+EXPORT const char *obs_module_name(void) { return "Chatterino+ Dock"; }
+EXPORT const char *obs_module_description(void) { return "Embeds the installed Chatterino+ window in a native OBS dock."; }
+EXPORT const char *obs_module_author(void) { return "kiri3shka1337"; }
+#define RESOLVE(dst,lib,name) do { (dst)=(void*)GetProcAddress((lib),(name)); if(!(dst))return false; }while(0)
+static bool prepare_container(void *container) {
+    /* A native container keeps the Win32 host below the dock in the HWND tree,
+       so raising a tab cannot stack its background over the chat. */
+    minimum_size(container,DOCK_MIN_WIDTH,CHAT_MIN_HEIGHT+58);
+    return widget_winid(container)!=0;
+}
+EXPORT bool obs_module_load(void) {
+    HMODULE frontend=GetModuleHandleW(L"obs-frontend-api.dll"), obs=GetModuleHandleW(L"obs.dll");
+    HMODULE gui=GetModuleHandleW(L"Qt6Gui.dll"), widgets=GetModuleHandleW(L"Qt6Widgets.dll"), core=GetModuleHandleW(L"Qt6Core.dll");
+    if(!frontend||!obs||!gui||!widgets||!core)return false;
+    get_version_fn get_version;
+    RESOLVE(get_version,obs,"obs_get_version");
+    RESOLVE(obs_log,obs,"blog");
+    uint32_t version=get_version();
+    if(version<OBS_33_0_3 || (version>>16)!=(OBS_33_0_3>>16)) {
+        log_message("Requires OBS 33.0.x x64, patch 3 or newer."); return false;
+    }
+    get_main_handle_fn get_main_handle;
+    RESOLVE(get_main_handle,frontend,"obs_frontend_get_main_window_handle");
+    HWND main_window=(HWND)get_main_handle();
+    if(!main_window || GetWindowThreadProcessId(main_window,NULL)!=GetCurrentThreadId()) {
+        log_message("OBS frontend is not on the current GUI thread; refusing to create the dock.");
+        return false;
+    }
+    RESOLVE(add_dock,frontend,"obs_frontend_add_dock_by_id");
+    RESOLVE(remove_dock,frontend,"obs_frontend_remove_dock");
+    RESOLVE(add_event,frontend,"obs_frontend_add_event_callback");
+    RESOLVE(remove_event,frontend,"obs_frontend_remove_event_callback");
+    RESOLVE(get_config_path,obs,"obs_module_get_config_path");
+    RESOLVE(obs_free,obs,"bfree");
+    RESOLVE(foreign_window,gui,"?fromWinId@QWindow@@SAPEAV1@_K@Z");
+    RESOLVE(create_container,widgets,"?createWindowContainer@QWidget@@SAPEAV1@PEAVQWindow@@PEAV1@V?$QFlags@W4WindowType@Qt@@@@@Z");
+    RESOLVE(widget_winid,widgets,"?winId@QWidget@@QEBA_KXZ");
+    RESOLVE(minimum_size,widgets,"?setMinimumSize@QWidget@@QEAAXHH@Z");
+    RESOLVE(delete_later,core,"?deleteLater@QObject@@QEAAXXZ");
+    WNDCLASSEXW wc={sizeof(wc)};
+    wc.hInstance=instance; wc.lpfnWndProc=host_proc; wc.lpszClassName=L"ChatterinoPlusDockHostV1";
+    wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
+    if(!RegisterClassExW(&wc)) return false;
+    load_config();
+    host=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"Chatterino+",
+      WS_POPUP|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0,0,400,600,NULL,NULL,instance,NULL);
+    if(!host) { UnregisterClassW(wc.lpszClassName,instance); return false; }
+    void *window=foreign_window((uintptr_t)host);
+    if(!window) { DestroyWindow(host); UnregisterClassW(wc.lpszClassName,instance); return false; }
+    void *container=create_container(window,NULL,0);
+    if(!container) { delete_later(window); DestroyWindow(host); UnregisterClassW(wc.lpszClassName,instance); return false; }
+    if(!add_dock(ID_DOCK,"Chatterino+",container)) {
+        delete_later(container); DestroyWindow(host); UnregisterClassW(wc.lpszClassName,instance); return false;
+    }
+    /* A parentless winId creates a top-level HWND with screen coordinates. */
+    if(!prepare_container(container)) {
+        remove_dock(ID_DOCK);
+        if(IsWindow(host)) DestroyWindow(host);
+        UnregisterClassW(wc.lpszClassName,instance); return false;
+    }
+    registered=true; stopping=false;
+    add_event(frontend_event,NULL);
+    SetTimer(host,ID_TIMER,900,NULL);
+    log_message("0.1.10: native dock container registered.");
+    return true;
+}
+EXPORT void obs_module_unload(void) {
+    if(remove_event) remove_event(frontend_event,NULL);
+    close_dock();
+    UnregisterClassW(L"ChatterinoPlusDockHostV1",instance);
+}
+BOOL WINAPI DllMain(HINSTANCE dll,DWORD reason,LPVOID reserved) {
+    (void)reserved;
+    if(reason==DLL_PROCESS_ATTACH) { instance=dll; DisableThreadLibraryCalls(dll); }
+    return TRUE;
+}
