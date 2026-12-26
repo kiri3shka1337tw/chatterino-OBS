@@ -446,7 +446,37 @@ static HWND child(const wchar_t *klass,const wchar_t *label,DWORD style,int id) 
     if(w) SendMessageW(w,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
     return w;
 }
+static bool cursor_over_chat(void) {
+    POINT p;
+    if(!embedded_valid() || GetParent(embedded)!=viewport || !GetCursorPos(&p)) return false;
+    HWND hit=WindowFromPoint(p);
+    return hit==embedded || (hit && IsChild(embedded,hit));
+}
+static void focus_chat(void) {
+    if(!embedded_valid() || GetParent(embedded)!=viewport || !responsive(embedded)) return;
+    HWND foreground=GetForegroundWindow();
+    DWORD foreground_pid=0;
+    if(!foreground || !GetWindowThreadProcessId(foreground,&foreground_pid)
+       || foreground_pid!=GetCurrentProcessId()) return;
+    GUITHREADINFO info={sizeof(info)};
+    if(GetGUIThreadInfo(0,&info) && info.hwndFocus
+       && (info.hwndFocus==embedded || IsChild(embedded,info.hwndFocus))) return;
+    DWORD chat_thread=GetWindowThreadProcessId(embedded,NULL);
+    DWORD obs_thread=GetCurrentThreadId();
+    if(!chat_thread) return;
+    if(chat_thread==obs_thread) { SetFocus(embedded); return; }
+    if(!AttachThreadInput(obs_thread,chat_thread,TRUE)) return;
+    /* shortcut: brief attachment may reset held keys; revisit if modifier-clicks regress. */
+    SetFocus(embedded);
+    AttachThreadInput(obs_thread,chat_thread,FALSE);
+}
 static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_PARENTNOTIFY) {
+        UINT event=LOWORD(wp);
+        if((event==WM_LBUTTONDOWN || event==WM_MBUTTONDOWN ||
+            event==WM_RBUTTONDOWN || event==WM_XBUTTONDOWN) && cursor_over_chat())
+            focus_chat();
+    }
     if(msg==WM_COMMAND && LOWORD(wp)==ID_TOGGLE)
         return SendMessageW(host,msg,wp,lp);
     return CallWindowProcW(viewport_proc_original,w,msg,wp,lp);
