@@ -511,9 +511,10 @@ static bool recently_started(DWORD pid) {
     GetSystemTimeAsFileTime(&now);
     ULARGE_INTEGER start={.LowPart=created.dwLowDateTime,.HighPart=created.dwHighDateTime};
     ULARGE_INTEGER current={.LowPart=now.dwLowDateTime,.HighPart=now.dwHighDateTime};
-    return current.QuadPart<start.QuadPart+300000000ULL; /* 30 seconds in FILETIME ticks */
+    return current.QuadPart<start.QuadPart+20000000ULL; /* 2 seconds in FILETIME ticks */
 }
 static bool executable_running(ULONGLONG *recheck) {
+    bool first_check=!*recheck;
     *recheck=0;
     HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
     if(snapshot==INVALID_HANDLE_VALUE) return false;
@@ -524,18 +525,21 @@ static bool executable_running(ULONGLONG *recheck) {
         wchar_t path[PATH_CAP];
         DWORD pid=entry.th32ProcessID;
         if(!get_process_path(pid,path) || _wcsicmp(path,exe_path)) continue;
-        if(has_chat_window(pid)) { found=true; break; }
-        /* A process left without a window must not block future OBS launches. */
-        if(recently_started(pid)) {
-            *recheck=GetTickCount64()+30000;
+        if(has_chat_window(pid)) { *recheck=0; found=true; break; }
+        /* Allow one startup grace period. A windowless helper can use the same EXE. */
+        if(first_check && recently_started(pid)) {
+            *recheck=GetTickCount64()+500;
             found=true;
-            break;
         }
     } while(Process32NextW(snapshot,&entry));
     CloseHandle(snapshot); return found;
 }
 static void start_executable(void) {
-    if(!valid_file(exe_path)) { set_status(L"Укажите EXE Chatterino+"); return; }
+    if(!valid_file(exe_path) && !installed_path(exe_path)) {
+        exe_path[0]=0;
+        set_status(L"Укажите EXE Chatterino+");
+        return;
+    }
     if(executable_running(&wait_until)) {
         if(wait_until) attempted_start=false;
         set_status(wait_until?L"Ожидание окна Chatterino+":L"Откройте окно Chatterino+ из трея");
@@ -592,8 +596,7 @@ static void poll(void) {
     if(!attempted_start) {
         if(GetTickCount64()<wait_until) return;
         attempted_start=true;
-        if(exe_path[0]) start_executable();
-        else set_status(L"Откройте чат из трея или нажмите «Подключить»");
+        start_executable();
     } else if(wait_until && GetTickCount64()>wait_until) {
         wait_until=0; set_status(L"Откройте чат из трея или проверьте путь");
     }
@@ -722,7 +725,6 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         if(HIWORD(wp)==BN_CLICKED) { switch(LOWORD(wp)) {
         case ID_ATTACH:
             if(embedded_valid()) { compact_mode=true; layout(); return 0; }
-            if(!valid_file(exe_path) && !installed_path(exe_path)) exe_path[0]=0;
             auto_connect=true; attempted_start=false; wait_until=retry_after=0;
             save_config(); poll(); return 0;
         case ID_TOGGLE:
@@ -829,7 +831,7 @@ EXPORT bool obs_module_load(void) {
     add_event(frontend_event,NULL);
     request_poll();
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.16: native dock container registered.");
+    log_message("0.1.17: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {

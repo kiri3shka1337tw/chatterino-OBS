@@ -52,6 +52,7 @@ int main(int argc,char **argv) {
     assert(chat && GetWindowThreadProcessId(chat,&pid) && pid==pi.dwProcessId);
     /* A hidden main window still belongs to a usable instance, unlike a leftover tooltip. */
     assert(has_chat_window(pid));
+    assert(executable_running(&wait_until) && !wait_until);
     WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=host_proc,.lpszClassName=L"DockTestHost"};
     assert(RegisterClassW(&wc));
     assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
@@ -85,8 +86,11 @@ int main(int argc,char **argv) {
     ShowWindowAsync(chat,SW_HIDE);
     SetWindowLongPtrW(chat,GWL_EXSTYLE,GetWindowLongPtrW(chat,GWL_EXSTYLE)|WS_EX_TOOLWINDOW);
     assert(!has_chat_window(pid));
-    assert(executable_running(&wait_until)); /* Allow a new process to create its window. */
-    assert(wait_until>GetTickCount64());
+    /* A windowless helper gets one short grace period, even if it stays alive. */
+    assert(executable_running(&wait_until));
+    assert(wait_until>GetTickCount64() && wait_until<=GetTickCount64()+900);
+    wait_until=GetTickCount64(); /* Simulate poll() reaching the deadline. */
+    assert(!executable_running(&wait_until));
     PostMessageW(chat,WM_CLOSE,0,0);
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
