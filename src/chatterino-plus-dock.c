@@ -29,6 +29,8 @@
 #define ID_PICK 102
 #define ID_DETACH 103
 #define ID_TOGGLE 104
+#define ID_TITLE 105
+#define ID_WINDOW_BUTTONS 106
 #define ID_TIMER 1
 #define ID_REDRAW 2
 #define EXTERNAL_MIN_WIDTH 200
@@ -68,6 +70,9 @@ static widget_winid_fn widget_winid;
 static minimum_size_fn minimum_size;
 static delete_later_fn delete_later;
 static HWND host, viewport, attach_button, pick_button, detach_button, status_label, toggle_button, embedded;
+static HWND title_cover, buttons_cover;
+static int title_gap, buttons_width, title_height;
+static COLORREF title_color=RGB(14,14,17);
 static WNDPROC viewport_proc_original;
 static LONG_PTR original_style, original_exstyle;
 static HWND original_parent;
@@ -200,6 +205,97 @@ static void CALLBACK window_shown(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj
     if(GetClassNameW(w,klass,128) && contains_i(klass,L"QWindow")) request_poll();
 }
 static void CALLBACK focus_event(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
+static void place_title(int w) {
+    UINT flags=SWP_NOACTIVATE|SWP_SHOWWINDOW;
+    if(title_height && w>title_gap)
+        SetWindowPos(title_cover,HWND_TOP,0,0,w-title_gap,title_height,flags);
+    else ShowWindow(title_cover,SW_HIDE);
+    if(title_height)
+        SetWindowPos(buttons_cover,HWND_TOP,w-buttons_width,0,buttons_width,title_height,flags);
+    else ShowWindow(buttons_cover,SW_HIDE);
+    if(!compact_mode || !embedded_valid()) ShowWindow(toggle_button,SW_HIDE);
+    else if(title_height) {
+        int size=min(w,min(title_height,buttons_width));
+        SetWindowPos(toggle_button,HWND_TOP,w-size,0,size,title_height,flags);
+    } else SetWindowPos(toggle_button,HWND_TOP,w>24?(w-24)/3:0,2,min(24,w),22,flags);
+}
+/* Chatterino+ draws the caption in Qt, but exposes its actual regions to Windows. */
+static int title_hit(POINT origin,int x,int y) {
+    DWORD_PTR hit;
+    if(!SendMessageTimeoutW(embedded,WM_NCHITTEST,0,MAKELPARAM(origin.x+x,origin.y+y),
+        SMTO_BLOCK|SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,12,&hit)) return HTERROR;
+    return (int)hit;
+}
+static bool window_button(int hit) {
+    return hit==HTMINBUTTON || hit==HTMAXBUTTON || hit==HTCLOSE;
+}
+static void match_title_color(POINT origin,int x,int height) {
+    /* Sample the blank top edge only when the chat itself is visible there. */
+    POINT p={origin.x+x,origin.y+2}, cursor;
+    if(WindowFromPoint(p)!=embedded || !GetCursorPos(&cursor) ||
+       (cursor.y>=origin.y && cursor.y<origin.y+height)) return;
+    HDC dc=GetDC(embedded);
+    if(!dc) return;
+    COLORREF color=GetPixel(dc,x,2);
+    ReleaseDC(embedded,dc);
+    if(color!=CLR_INVALID) title_color=color;
+}
+static void refresh_title(bool full) {
+    RECT r,v;
+    POINT origin={0};
+    /* An async resize can leave the chat at its previous width for one frame. */
+    if(!embedded_valid() || GetParent(embedded)!=viewport || !IsWindowVisible(embedded) ||
+       IsHungAppWindow(embedded) || !chat_bounds(&v) || !GetClientRect(embedded,&r) ||
+       !EqualRect(&r,&v) || !ClientToScreen(embedded,&origin)) return;
+    int w=r.right, y=MulDiv(14,GetDpiForWindow(embedded),96), x=w-y;
+    if(x<y || y<1) return;
+    int hit=title_hit(origin,x,y);
+    if(hit<0) return;
+    int gap=0, buttons=0, height=0;
+    if(window_button(hit)) {
+        /* Between resizes only check whether the account or toolbar has changed. */
+        if(!full && title_height && GetWindow(viewport,GW_CHILD)!=embedded) {
+            int left=w-title_gap, right=w-buttons_width;
+            if(left==0 && title_hit(origin,y,y)!=HTCAPTION) return;
+            if(left>0 && title_hit(origin,left-1,y)==HTCAPTION && title_hit(origin,left,y)==HTCLIENT &&
+               title_hit(origin,right-1,y)==HTCLIENT && window_button(title_hit(origin,right,y))) return;
+        }
+        /* Find the bottom of the bar, then the two edges of the usable middle section. */
+        int lo=y, hi=min(r.bottom,8*y);
+        while(lo<hi) {
+            int mid=(lo+hi)/2;
+            hit=title_hit(origin,x,mid);
+            if(hit<0) return;
+            if(window_button(hit)) lo=mid+1; else hi=mid;
+        }
+        height=lo;
+        lo=0; hi=x;
+        while(lo<hi) {
+            int mid=(lo+hi)/2;
+            hit=title_hit(origin,mid,y);
+            if(hit<0) return;
+            if(window_button(hit)) hi=mid; else lo=mid+1;
+        }
+        buttons=w-lo;
+        bool caption=false;
+        hi=lo; lo=0;
+        while(lo<hi) {
+            int mid=(lo+hi)/2;
+            hit=title_hit(origin,mid,y);
+            if(hit<0) return;
+            if(hit==HTCAPTION) caption=true;
+            if(hit==HTCAPTION || hit==HTLEFT) lo=mid+1; else hi=mid;
+        }
+        gap=caption?w-lo:w;
+        /* When only the resize border is left, it hides the first button's edge. */
+        if(!caption && lo==w-buttons) buttons=buttons_width>buttons?buttons_width:w;
+        if(full && gap-buttons>4) match_title_color(origin,w-buttons-3,height);
+    }
+    if(gap==title_gap && buttons==buttons_width && height==title_height &&
+       GetWindow(viewport,GW_CHILD)!=embedded) return;
+    title_gap=gap; buttons_width=buttons; title_height=height;
+    place_title(w);
+}
 static bool queue_chat_redraw(void) {
     if(embedded_valid() && GetParent(embedded)==viewport)
         return SetTimer(host,ID_REDRAW,100,NULL)!=0;
@@ -210,8 +306,7 @@ static bool redraw_chat(void) {
     RECT v;
     if(!embedded_valid() || GetParent(embedded)!=viewport || IsHungAppWindow(embedded)
        || !chat_bounds(&v)) return false;
-    if(compact_mode && IsWindow(toggle_button))
-        SetWindowPos(toggle_button,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    refresh_title(true);
     return RedrawWindow(viewport,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN) &&
            RedrawWindow(embedded,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_FRAME);
 }
@@ -221,6 +316,10 @@ static void stop_tracking(void) {
     if(location_hook) UnhookWinEvent(location_hook);
     if(activation_hook) UnhookWinEvent(activation_hook);
     show_hook=move_hook=location_hook=activation_hook=NULL;
+    title_gap=buttons_width=title_height=0;
+    if(IsWindow(title_cover)) ShowWindow(title_cover,SW_HIDE);
+    if(IsWindow(buttons_cover)) ShowWindow(buttons_cover,SW_HIDE);
+    if(IsWindow(toggle_button)) ShowWindow(toggle_button,SW_HIDE);
     if(IsWindow(host)) KillTimer(host,ID_REDRAW);
 }
 static void close_embedded_chat(void) {
@@ -280,11 +379,7 @@ static void layout(void) {
     MoveWindow(detach_button,12+2*a,by,a,27,TRUE);
     MoveWindow(status_label,5,35,w>10?w-10:1,20,TRUE);
     MoveWindow(viewport,0,top,w>0?w:1,h>top?h-top:1,TRUE);
-    if(IsWindow(toggle_button)) {
-        ShowWindow(toggle_button,compact?SW_SHOWNOACTIVATE:SW_HIDE);
-        /* Keep the toggle clear of the chat's own title-bar buttons. */
-        if(compact) SetWindowPos(toggle_button,HWND_TOP,w>24?(w-24)/3:0,2,24,22,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-    }
+    if(IsWindow(toggle_button)) place_title(w);
     fit_chat();
     queue_chat_redraw();
 }
@@ -342,7 +437,7 @@ static bool dock_window(const struct match *m) {
     if(IsIconic(w)||IsZoomed(w)) ShowWindowAsync(w,SW_RESTORE);
     SetLastError(0);
     /* Keep WS_BORDER and WS_THICKFRAME so Qt subtracts the same side margins as Chatterino+'s WM_NCCALCSIZE. */
-    LONG_PTR style=(original_style & ~(WS_POPUP|WS_DLGFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MINIMIZE|WS_MAXIMIZE)) | WS_CHILD;
+    LONG_PTR style=(original_style & ~(WS_POPUP|WS_DLGFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_MINIMIZE|WS_MAXIMIZE)) | WS_CHILD|WS_CLIPSIBLINGS;
     LONG_PTR old=SetWindowLongPtrW(w,GWL_STYLE,style);
     if(!old && GetLastError()) { status_error(L"Не удалось изменить стиль окна",GetLastError()); return false; }
     SetLastError(0);
@@ -370,6 +465,7 @@ static bool dock_window(const struct match *m) {
     ShowWindowAsync(w,SW_SHOW);
     compact_mode=true;
     layout();
+    refresh_title(true);
     /* Never persist an arbitrary process path discovered by enumeration. */
     if(!exe_path[0]) {
         wchar_t known[PATH_CAP], actual[PATH_CAP];
@@ -428,6 +524,7 @@ static void poll(void) {
     if(!IsWindowVisible(host)) return;
     if(embedded_valid()) {
         fit_chat();
+        refresh_title(false);
         if(GetParent(embedded)!=viewport && restore_external()) {
             auto_connect=false; save_config(); set_status(L"Окно отсоединено приложением"); layout();
         }
@@ -504,6 +601,28 @@ static void CALLBACK focus_event(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj,
         focus_chat();
 }
 static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_CTLCOLORSTATIC && ((HWND)lp==title_cover || (HWND)lp==buttons_cover)) {
+        SetBkColor((HDC)wp,title_color);
+        SetDCBrushColor((HDC)wp,title_color);
+        return (LRESULT)GetStockObject(DC_BRUSH);
+    }
+    if(msg==WM_DRAWITEM && wp==ID_TOGGLE) {
+        DRAWITEMSTRUCT *item=(DRAWITEMSTRUCT*)lp;
+        HBRUSH brush=GetStockObject(DC_BRUSH);
+        SetDCBrushColor(item->hDC,title_color);
+        FillRect(item->hDC,&item->rcItem,brush);
+        int light=GetRValue(title_color)+2*GetGValue(title_color)+GetBValue(title_color);
+        SetDCBrushColor(item->hDC,light>480?RGB(32,32,32):RGB(218,218,222));
+        int d=max(2,item->rcItem.bottom/10);
+        int x=(item->rcItem.right-5*d)/2, y=(item->rcItem.bottom-d)/2;
+        if(item->itemState&ODS_SELECTED) y++;
+        for(int i=0;i<3;i++,x+=2*d) {
+            RECT dot={x,y,x+d,y+d};
+            FillRect(item->hDC,&dot,brush);
+        }
+        if(item->itemState&ODS_FOCUS) DrawFocusRect(item->hDC,&item->rcItem);
+        return TRUE;
+    }
     if(msg==WM_MOUSEACTIVATE && cursor_over_chat()) return MA_ACTIVATE;
     if(msg==WM_PARENTNOTIFY) {
         UINT event=LOWORD(wp);
@@ -526,11 +645,15 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         viewport=child(L"STATIC",L"",WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0);
         if(viewport)
             viewport_proc_original=(WNDPROC)SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc);
-        if(viewport && viewport_proc_original)
-            toggle_button=CreateWindowExW(0,L"BUTTON",L"...",WS_CHILD|BS_PUSHBUTTON,
+        if(viewport && viewport_proc_original) {
+            DWORD cover=WS_CHILD|WS_CLIPSIBLINGS|SS_NOTIFY;
+            title_cover=CreateWindowExW(0,L"STATIC",L"",cover,0,0,0,0,viewport,(HMENU)(INT_PTR)ID_TITLE,instance,NULL);
+            buttons_cover=CreateWindowExW(0,L"STATIC",L"",cover,0,0,0,0,viewport,(HMENU)(INT_PTR)ID_WINDOW_BUTTONS,instance,NULL);
+            toggle_button=CreateWindowExW(0,L"BUTTON",L"Показать панель управления",WS_CHILD|WS_CLIPSIBLINGS|BS_OWNERDRAW,
                 0,0,0,0,viewport,(HMENU)(INT_PTR)ID_TOGGLE,instance,NULL);
-        if(toggle_button) ShowWindow(toggle_button,SW_HIDE);
-        if(!attach_button||!pick_button||!detach_button||!status_label||!viewport||!toggle_button) return -1;
+        }
+        if(!attach_button||!pick_button||!detach_button||!status_label||!viewport||
+           !title_cover||!buttons_cover||!toggle_button) return -1;
         return 0;
     case WM_SIZE: {
         RECT before;
@@ -657,7 +780,7 @@ EXPORT bool obs_module_load(void) {
     add_event(frontend_event,NULL);
     request_poll();
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.15: native dock container registered.");
+    log_message("0.1.16: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {

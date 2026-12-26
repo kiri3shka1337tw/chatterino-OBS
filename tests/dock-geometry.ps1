@@ -11,6 +11,14 @@ public static class DockGeometry {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
   [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int x,y; }
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hwnd,ref POINT p);
+  [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr hwnd,POINT p,uint skip);
+  public static IntPtr At(IntPtr viewport,int x,int y) {
+    var p=new POINT{x=x,y=y};
+    if(!ScreenToClient(viewport,ref p)) throw new Exception("Cannot map chat point.");
+    return ChildWindowFromPointEx(viewport,p,7);
+  }
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   [StructLayout(LayoutKind.Sequential)] struct MINMAXINFO {
     public int reservedX, reservedY, maxW, maxH, maxX, maxY, minTrackW, minTrackH, maxTrackW, maxTrackH;
@@ -59,17 +67,34 @@ try {
     if([Math]::Abs($delta) -gt 2){throw "Qt $edge edge differs from the viewport by $delta px."}
   }
   $toggle=[DockGeometry]::GetDlgItem($parent,104)
+  $title=[DockGeometry]::GetDlgItem($parent,105)
+  $buttons=[DockGeometry]::GetDlgItem($parent,106)
+  $groups=$chat.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)
+  $row=@($groups | ForEach-Object {$_.Current} | Where-Object {
+    [Math]::Abs($_.BoundingRectangle.Top-$layout.Top) -le 2 -and $_.BoundingRectangle.Width -gt 0
+  } | Sort-Object {$_.BoundingRectangle.Left})
+  $actions=@($row | Where-Object ClassName -eq 'chatterino::Button')
+  if($actions.Count -lt 3){throw 'Cannot identify the three Chatterino+ window buttons.'}
+  $systemLeft=$actions[-3].BoundingRectangle.Left
+  foreach($group in $row){
+    $b=$group.BoundingRectangle
+    $x=($b.Left+$b.Right)/2
+    $y=($b.Top+$b.Bottom)/2
+    if($x -ge $view.Right){continue}
+    $hit=[DockGeometry]::At($parent,$x,$y)
+    if($b.Left -ge $systemLeft){
+      if($buttons -eq [IntPtr]::Zero -or $hit -notin @($buttons,$toggle)){throw 'An embedded window button is exposed.'}
+    } elseif($group.ClassName -eq 'chatterino::BaseWidget'){
+      if($title -eq [IntPtr]::Zero -or $hit -ne $title){throw 'The Chatterino+ window title is exposed.'}
+    } elseif($hit -ne $hwnd){throw 'A chat control in the title bar is covered.'}
+  }
   if([DockGeometry]::IsWindowVisible($toggle)){
-    $button=[System.Windows.Automation.AutomationElement]::FromHandle($toggle).Current.BoundingRectangle
-    $groups=$chat.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)
-    foreach($group in $groups){
-      $bounds=$group.Current.BoundingRectangle
-      if($bounds.Left -gt $layout.Left+$layout.Width/2 -and $button.IntersectsWith($bounds)){
-        throw 'Compact toggle overlaps a control on the right of the chat title bar.'
-      }
+    $b=[System.Windows.Automation.AutomationElement]::FromHandle($toggle).Current.BoundingRectangle
+    if($b.Left -lt $systemLeft-2 -or [DockGeometry]::At($parent,($b.Left+$b.Right)/2,($b.Top+$b.Bottom)/2) -ne $toggle){
+      throw 'The compact toggle is blocked or covers a chat control.'
     }
   }
-  'PASS: Qt layout fits the dock.'
+  'PASS: Qt layout fits the dock and title bar hit targets match.'
 } finally {
   [void][DockGeometry]::SetThreadDpiAwarenessContext($old)
 }
