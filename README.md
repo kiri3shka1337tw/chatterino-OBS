@@ -2,6 +2,8 @@
 
 Плагин для OBS Studio: встраивает окно установленного Chatterino+ в док-панель. Windows x64.
 
+[![Telegram](https://img.shields.io/badge/Telegram-26A5E4?style=flat&logo=telegram&logoColor=white)](https://t.me/kiri3shka1337)
+
 ## Возможности
 
 - Компактный режим с мини-кнопкой `…`, которая возвращает панель к обычному виду.
