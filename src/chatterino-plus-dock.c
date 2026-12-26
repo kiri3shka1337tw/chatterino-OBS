@@ -471,6 +471,7 @@ static void focus_chat(void) {
     AttachThreadInput(obs_thread,chat_thread,FALSE);
 }
 static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_MOUSEACTIVATE && cursor_over_chat()) return MA_ACTIVATE;
     if(msg==WM_PARENTNOTIFY) {
         UINT event=LOWORD(wp);
         if((event==WM_LBUTTONDOWN || event==WM_MBUTTONDOWN ||

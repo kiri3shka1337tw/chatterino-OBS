@@ -1,4 +1,4 @@
-# During the interval, switch to OBS and click the embedded chat.
+# During the interval, switch to OBS and single-click the embedded chat without opening Settings.
 param(
   [ValidateSet('chat','obs')][string]$Expected='chat',
   [ValidateRange(1,30)][int]$Seconds=20
