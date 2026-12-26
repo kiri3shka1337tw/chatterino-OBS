@@ -50,6 +50,8 @@ int main(int argc,char **argv) {
     HWND chat=FindWindowW(klass,NULL);
     DWORD pid;
     assert(chat && GetWindowThreadProcessId(chat,&pid) && pid==pi.dwProcessId);
+    /* A hidden main window still belongs to a usable instance, unlike a leftover tooltip. */
+    assert(has_chat_window(pid));
     WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=host_proc,.lpszClassName=L"DockTestHost"};
     assert(RegisterClassW(&wc));
     assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
@@ -63,6 +65,7 @@ int main(int argc,char **argv) {
     ULONGLONG elapsed=GetTickCount64()-start;
     fprintf(stderr,"Visible window attached in %llu ms\n",elapsed);
     assert(embedded==chat && GetParent(chat)==viewport && !show_hook);
+    assert(has_chat_window(pid));
     SendMessageW(host,WM_COMMAND,ID_DETACH,0);
     assert(!auto_connect && !GetParent(chat) && !show_hook);
     ShowWindow(host,SW_HIDE);
@@ -79,6 +82,11 @@ int main(int argc,char **argv) {
     assert(embedded==chat && GetParent(chat)==viewport);
     close_dock();
     assert(!GetParent(chat) && !host && !config_file[0] && !show_hook);
+    ShowWindowAsync(chat,SW_HIDE);
+    SetWindowLongPtrW(chat,GWL_EXSTYLE,GetWindowLongPtrW(chat,GWL_EXSTYLE)|WS_EX_TOOLWINDOW);
+    assert(!has_chat_window(pid));
+    assert(executable_running(&wait_until)); /* Allow a new process to create its window. */
+    assert(wait_until>GetTickCount64());
     PostMessageW(chat,WM_CLOSE,0,0);
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);

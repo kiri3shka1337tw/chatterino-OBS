@@ -473,12 +473,48 @@ static bool dock_window(const struct match *m) {
             wcscpy(exe_path,known);
     }
     auto_connect=true; attempted_start=true;
-    retry_after=0; check_until=GetTickCount64()+10000;
+    wait_until=retry_after=0; check_until=GetTickCount64()+10000;
     save_config(); set_status(L"Chatterino+ подключён");
     log_message("Attached chat window at dock size.");
     return true;
 }
-static bool executable_running(void) {
+static BOOL CALLBACK check_chat_window(HWND w,LPARAM data) {
+    struct match *m=(struct match*)data;
+    DWORD pid;
+    if(!GetWindowThreadProcessId(w,&pid) || pid!=m->pid) return TRUE;
+    wchar_t klass[128];
+    if(!GetClassNameW(w,klass,128)) return TRUE;
+    if(contains_i(klass,L"TrayIconMessageWindow") ||
+       (contains_i(klass,L"QWindow") && !(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW))) {
+        m->hwnd=w;
+        return FALSE;
+    }
+    return TRUE;
+}
+static BOOL CALLBACK check_chat_tree(HWND w,LPARAM data) {
+    if(!check_chat_window(w,data)) return FALSE;
+    EnumChildWindows(w,check_chat_window,data);
+    return !((struct match*)data)->hwnd;
+}
+static bool has_chat_window(DWORD pid) {
+    /* A hidden Qt window, tray icon or chat docked in another OBS still counts. */
+    struct match m={.pid=pid};
+    return !EnumWindows(check_chat_tree,(LPARAM)&m);
+}
+static bool recently_started(DWORD pid) {
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process) return true;
+    FILETIME created,exit_time,kernel,user,now;
+    BOOL ok=GetProcessTimes(process,&created,&exit_time,&kernel,&user);
+    CloseHandle(process);
+    if(!ok) return true;
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER start={.LowPart=created.dwLowDateTime,.HighPart=created.dwHighDateTime};
+    ULARGE_INTEGER current={.LowPart=now.dwLowDateTime,.HighPart=now.dwHighDateTime};
+    return current.QuadPart<start.QuadPart+300000000ULL; /* 30 seconds in FILETIME ticks */
+}
+static bool executable_running(ULONGLONG *recheck) {
+    *recheck=0;
     HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
     if(snapshot==INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W entry={sizeof(entry)}; bool found=false;
@@ -486,13 +522,25 @@ static bool executable_running(void) {
     if(Process32FirstW(snapshot,&entry)) do {
         if(entry.th32ProcessID==GetCurrentProcessId() || _wcsicmp(entry.szExeFile,name)) continue;
         wchar_t path[PATH_CAP];
-        if(get_process_path(entry.th32ProcessID,path) && !_wcsicmp(path,exe_path)) { found=true; break; }
+        DWORD pid=entry.th32ProcessID;
+        if(!get_process_path(pid,path) || _wcsicmp(path,exe_path)) continue;
+        if(has_chat_window(pid)) { found=true; break; }
+        /* A process left without a window must not block future OBS launches. */
+        if(recently_started(pid)) {
+            *recheck=GetTickCount64()+30000;
+            found=true;
+            break;
+        }
     } while(Process32NextW(snapshot,&entry));
     CloseHandle(snapshot); return found;
 }
 static void start_executable(void) {
     if(!valid_file(exe_path)) { set_status(L"Укажите EXE Chatterino+"); return; }
-    if(executable_running()) { wait_until=0; set_status(L"Откройте окно Chatterino+ из трея"); return; }
+    if(executable_running(&wait_until)) {
+        if(wait_until) attempted_start=false;
+        set_status(wait_until?L"Ожидание окна Chatterino+":L"Откройте окно Chatterino+ из трея");
+        return;
+    }
     wchar_t command[PATH_CAP], working[PATH_CAP];
     if(wcslen(exe_path)+3>=PATH_CAP) { set_status(L"Слишком длинный путь"); return; }
     swprintf(command,PATH_CAP,L"\"%ls\"",exe_path);
@@ -542,6 +590,7 @@ static void poll(void) {
         return;
     }
     if(!attempted_start) {
+        if(GetTickCount64()<wait_until) return;
         attempted_start=true;
         if(exe_path[0]) start_executable();
         else set_status(L"Откройте чат из трея или нажмите «Подключить»");
