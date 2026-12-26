@@ -99,11 +99,19 @@ static bool valid_file(const wchar_t *s) {
     DWORD a=GetFileAttributesW(s);
     return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY);
 }
-static bool installed_path(wchar_t *out) {
+/* For a running window, only accept the matching installation, even if both exist. */
+static bool installed_path(wchar_t *out,const wchar_t *running_path) {
+    static const wchar_t *const dirs[]={L"Chatterino+",L"Chatterino by Rish"};
     wchar_t local[MAX_PATH];
+    out[0]=0;
     if(FAILED(SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,SHGFP_TYPE_CURRENT,local))) return false;
-    swprintf(out,PATH_CAP,L"%ls\\Programs\\Chatterino by Rish\\chatterino.exe",local);
-    return valid_file(out);
+    for(size_t i=0;i<sizeof(dirs)/sizeof(dirs[0]);++i) {
+        int n=swprintf(out,PATH_CAP,L"%ls\\Programs\\%ls\\chatterino.exe",local,dirs[i]);
+        if(n<=0 || n>=PATH_CAP) continue;
+        if((!running_path || !_wcsicmp(out,running_path)) && valid_file(out)) return true;
+    }
+    out[0]=0;
+    return false;
 }
 static bool contains_i(const wchar_t *hay,const wchar_t *needle) {
     size_t n=wcslen(needle);
@@ -468,9 +476,8 @@ static bool dock_window(const struct match *m) {
     refresh_title(true);
     /* Never persist an arbitrary process path discovered by enumeration. */
     if(!exe_path[0]) {
-        wchar_t known[PATH_CAP], actual[PATH_CAP];
-        if(installed_path(known) && get_process_path(pid,actual) && !_wcsicmp(known,actual))
-            wcscpy(exe_path,known);
+        wchar_t actual[PATH_CAP];
+        if(get_process_path(pid,actual)) installed_path(exe_path,actual);
     }
     auto_connect=true; attempted_start=true;
     wait_until=retry_after=0; check_until=GetTickCount64()+10000;
@@ -535,7 +542,7 @@ static bool executable_running(ULONGLONG *recheck) {
     CloseHandle(snapshot); return found;
 }
 static void start_executable(void) {
-    if(!valid_file(exe_path) && !installed_path(exe_path)) {
+    if(!valid_file(exe_path) && !installed_path(exe_path,NULL)) {
         exe_path[0]=0;
         set_status(L"Укажите EXE Chatterino+");
         return;
@@ -831,7 +838,7 @@ EXPORT bool obs_module_load(void) {
     add_event(frontend_event,NULL);
     request_poll();
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.17: native dock container registered.");
+    log_message("0.1.18: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
