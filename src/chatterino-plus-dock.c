@@ -185,7 +185,8 @@ static bool chat_bounds(RECT *r) {
     /* A collapsed dock can leave less room than Qt's native frame margins. */
     return GetClientRect(viewport,r) && r->right>=CHAT_MIN_WIDTH && r->bottom>=CHAT_MIN_HEIGHT;
 }
-static HWINEVENTHOOK move_hook, location_hook;
+static HWINEVENTHOOK move_hook, location_hook, activation_hook;
+static void CALLBACK focus_event(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
 static bool queue_chat_redraw(void) {
     if(embedded_valid() && GetParent(embedded)==viewport)
         return SetTimer(host,ID_REDRAW,100,NULL)!=0;
@@ -204,7 +205,8 @@ static bool redraw_chat(void) {
 static void stop_tracking(void) {
     if(move_hook) UnhookWinEvent(move_hook);
     if(location_hook) UnhookWinEvent(location_hook);
-    move_hook=location_hook=NULL;
+    if(activation_hook) UnhookWinEvent(activation_hook);
+    move_hook=location_hook=activation_hook=NULL;
     if(IsWindow(host)) KillTimer(host,ID_REDRAW);
 }
 static void close_embedded_chat(void) {
@@ -338,6 +340,7 @@ static bool dock_window(const struct match *m) {
     stop_tracking();
     move_hook=SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZESTART,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
     location_hook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
+    activation_hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,focus_event,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);
     SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle & ~(WS_EX_APPWINDOW|WS_EX_TOPMOST|WS_EX_WINDOWEDGE));
     if(!SetWindowPos(w,NULL,0,0,v.right,v.bottom,
                      SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS)) {
@@ -469,6 +472,12 @@ static void focus_chat(void) {
     /* shortcut: brief attachment may reset held keys; revisit if modifier-clicks regress. */
     SetFocus(embedded);
     AttachThreadInput(obs_thread,chat_thread,FALSE);
+}
+static void CALLBACK focus_event(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj,LONG child_id,DWORD thread,DWORD time) {
+    (void)hook; (void)w; (void)obj; (void)child_id; (void)thread; (void)time;
+    if(event==EVENT_SYSTEM_FOREGROUND && !stopping && embedded_valid()
+       && GetParent(embedded)==viewport && cursor_over_chat())
+        focus_chat();
 }
 static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_MOUSEACTIVATE && cursor_over_chat()) return MA_ACTIVATE;
