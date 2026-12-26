@@ -1,7 +1,7 @@
 {
   "display_name": "Chatterino+ Dock",
   "id": "local.chatterino-plus-dock",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "os_arch": "windows-x64",
   "name": "Chatterino+ Dock",
   "description": "Dock Chatterino+ in OBS Studio 33.0.x x64 (patch 3 or later).",

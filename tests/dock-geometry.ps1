@@ -12,6 +12,19 @@ public static class DockGeometry {
   [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
   [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [StructLayout(LayoutKind.Sequential)] struct MINMAXINFO {
+    public int reservedX, reservedY, maxW, maxH, maxX, maxY, minTrackW, minTrackH, maxTrackW, maxTrackH;
+  }
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg,
+    IntPtr wp, ref MINMAXINFO info, uint flags, uint timeout, out IntPtr result);
+  public static int ContainerMinWidth(IntPtr viewport) {
+    IntPtr container=GetParent(GetParent(viewport)), result;
+    var info=new MINMAXINFO();
+    if(container==IntPtr.Zero ||
+       SendMessageTimeoutW(container,0x24,IntPtr.Zero,ref info,2,500,out result)==IntPtr.Zero ||
+       info.minTrackH<=0) throw new Exception("Cannot read the dock container's WM_GETMINMAXINFO.");
+    return info.minTrackW;
+  }
   public static IntPtr FindChat(IntPtr obs, uint[] chatPids) {
     IntPtr result = IntPtr.Zero;
     EnumChildWindows(obs, (hwnd, param) => {
@@ -34,6 +47,8 @@ $old=[DockGeometry]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
   # Win32 client rectangles can match even when Qt lays out controls beyond the right edge.
   $parent=[DockGeometry]::GetParent($hwnd)
+  $minWidth=[DockGeometry]::ContainerMinWidth($parent)
+  if($minWidth -gt 0){throw "The dock container still requires a width of $minWidth px."}
   $chat=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
   $view=[System.Windows.Automation.AutomationElement]::FromHandle($parent).Current.BoundingRectangle
   $layout=$chat.Current.BoundingRectangle

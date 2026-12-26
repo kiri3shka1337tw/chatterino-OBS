@@ -31,8 +31,7 @@
 #define ID_TOGGLE 104
 #define ID_TIMER 1
 #define ID_REDRAW 2
-#define DOCK_MIN_WIDTH 420
-#define CHAT_MIN_WIDTH 200
+#define EXTERNAL_MIN_WIDTH 200
 #define CHAT_MIN_HEIGHT 150
 #define PATH_CAP 32768
 #define EVENT_EXIT 17
@@ -167,7 +166,7 @@ static BOOL CALLBACK find_window(HWND w,LPARAM data) {
         if(GetWindowPlacement(w,&p)) { width=p.rcNormalPosition.right-p.rcNormalPosition.left;
           height=p.rcNormalPosition.bottom-p.rcNormalPosition.top; }
     }
-    if(width<CHAT_MIN_WIDTH || height<CHAT_MIN_HEIGHT) return TRUE;
+    if(width<EXTERNAL_MIN_WIDTH || height<CHAT_MIN_HEIGHT) return TRUE;
     wchar_t path[PATH_CAP]; if(!get_process_path(pid,path)) return TRUE;
     if(exe_path[0] ? _wcsicmp(exe_path,path)!=0 : !plus_path(path)) return TRUE;
     uint64_t area=(uint64_t)width*height;
@@ -182,8 +181,8 @@ static bool embedded_valid(void) {
     GetWindowThreadProcessId(embedded,&pid); return pid==embedded_pid;
 }
 static bool chat_bounds(RECT *r) {
-    /* A collapsed dock can leave less room than Qt's native frame margins. */
-    return GetClientRect(viewport,r) && r->right>=CHAT_MIN_WIDTH && r->bottom>=CHAT_MIN_HEIGHT;
+    /* layout() uses a one-pixel placeholder when the dock is collapsed. */
+    return GetClientRect(viewport,r) && r->right>1 && r->bottom>=CHAT_MIN_HEIGHT;
 }
 static HWINEVENTHOOK move_hook, location_hook, activation_hook;
 static void CALLBACK focus_event(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
@@ -232,8 +231,9 @@ static void fit_chat(void) {
         LONG top=outer.top+v.top-client.top;
         LONG right=outer.right+v.right-client.right;
         LONG bottom=outer.bottom+v.bottom-client.bottom;
+        /* Don't let the standalone window's tracking minimum override the dock width. */
         SetWindowPos(embedded,NULL,left,top,right-left,bottom-top,
-                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS|SWP_NOSENDCHANGING);
         queue_chat_redraw();
     }
 }
@@ -344,7 +344,8 @@ static bool dock_window(const struct match *m) {
     location_hook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
     activation_hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,focus_event,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);
     SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle & ~(WS_EX_APPWINDOW|WS_EX_TOPMOST|WS_EX_WINDOWEDGE));
-    if(!SetWindowPos(w,NULL,0,0,v.right,v.bottom,
+    /* Recalculate the frame before fit_chat() sizes the client area. */
+    if(!SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|
                      SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS)) {
         DWORD code=GetLastError();
         restore_external();
@@ -570,7 +571,7 @@ EXPORT const char *obs_module_author(void) { return "kiri3shka1337"; }
 static bool prepare_container(void *container) {
     /* A native container keeps the Win32 host below the dock in the HWND tree,
        so raising a tab cannot stack its background over the chat. */
-    minimum_size(container,DOCK_MIN_WIDTH,CHAT_MIN_HEIGHT+58);
+    minimum_size(container,0,CHAT_MIN_HEIGHT+58);
     return widget_winid(container)!=0;
 }
 EXPORT bool obs_module_load(void) {
@@ -626,7 +627,7 @@ EXPORT bool obs_module_load(void) {
     registered=true; stopping=false;
     add_event(frontend_event,NULL);
     SetTimer(host,ID_TIMER,900,NULL);
-    log_message("0.1.14: native dock container registered.");
+    log_message("0.1.15: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
