@@ -1,8 +1,27 @@
 /* Use build.cmd's Zig flags and libraries, building a console exe instead of a DLL. */
 #undef NDEBUG
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static BOOL WINAPI enumerate_windows(WNDENUMPROC,LPARAM);
+#define EnumWindows enumerate_windows
 #include "../src/chatterino-plus-dock.c"
+#undef EnumWindows
 #include <assert.h>
 #include <stdio.h>
+
+static HANDLE close_after_search;
+static BOOL WINAPI enumerate_windows(WNDENUMPROC callback,LPARAM data) {
+    BOOL result=EnumWindows(callback,data);
+    if(callback==find_window && close_after_search) {
+        HWND w=((struct match*)data)->hwnd;
+        assert(w && PostMessageW(w,WM_CLOSE,0,0));
+        assert(WaitForSingleObject(close_after_search,1500)==WAIT_OBJECT_0 && !IsWindow(w));
+        close_after_search=NULL;
+    }
+    return result;
+}
 
 static const wchar_t klass[]=L"DockTestQWindow";
 
@@ -52,6 +71,7 @@ int main(int argc,char **argv) {
         /* In the exit test the GUI loop outlives the window, as it can in Qt. */
         while((argc==3 || IsWindow(chat)) && GetMessageW(&msg,NULL,0,0)>0 && msg.message!=WM_TIMER) {
             if(msg.message==WM_APP+10) return 7;
+            if(msg.message==WM_APP+11) return 0;
             DispatchMessageW(&msg);
         }
         return 0;
@@ -71,7 +91,8 @@ int main(int argc,char **argv) {
     WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=host_proc,.lpszClassName=L"DockTestHost"};
     assert(RegisterClassW(&wc));
     assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
-    registered=attempted_start=auto_connect=true;
+    registered=auto_connect=true;
+    wait_until=GetTickCount64()+30000;
     poll();
     assert(timer_interval==900);
     assert(!embedded && !config_file[0] && show_hook);
@@ -86,7 +107,7 @@ int main(int argc,char **argv) {
     assert(embedded==chat && GetParent(chat)==viewport && !show_hook);
     assert(timer_interval==5000);
     ShowWindow(host,SW_HIDE);
-    assert(timer_interval==15000);
+    assert(timer_interval==30000);
     ShowWindow(host,SW_SHOWNOACTIVATE);
     assert(timer_interval==5000);
     assert(has_chat_window(pid));
@@ -120,14 +141,24 @@ int main(int argc,char **argv) {
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, WINDOW_GONE, EXISTING, DETACHED };
-    for(int i=CRASH;i<=DETACHED;i++) {
-        chat=spawn_chat(name,true,&pi);
+    enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, WINDOW_GONE, EXISTING, DETACHED, CLOSED, VANISHED };
+    for(int i=CRASH;i<=VANISHED;i++) {
+        chat=spawn_chat(name,i!=VANISHED,&pi);
         pid=pi.dwProcessId;
         assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
         registered=attempted_start=auto_connect=true;
         stopping=obs_exiting=false;
         wait_until=retry_after=0;
+        if(i==VANISHED) {
+            ShowWindow(chat,SW_SHOWNOACTIVATE);
+            close_after_search=pi.hProcess;
+            poll();
+            assert(!close_after_search && auto_connect && show_hook && timer_interval==900 && !embedded);
+            close_dock();
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            continue;
+        }
         if(i!=EXISTING) launched=pi;
         PROCESS_INFORMATION other={0};
         HWND second=NULL;
@@ -145,12 +176,16 @@ int main(int argc,char **argv) {
         }
         HANDLE child=OpenProcess(SYNCHRONIZE,FALSE,pid);
         assert(child);
-        if(i==CRASH || i==SECOND_CRASH) {
-            assert(PostMessageW(chat,WM_APP+10,0,0));
+        if(i==CRASH || i==SECOND_CRASH || i==CLOSED) {
+            if(i==CLOSED) restart_after=0;
+            assert(PostMessageW(chat,i==CLOSED?WM_APP+11:WM_APP+10,0,0));
             pump_until(false,1500);
             assert(WaitForSingleObject(child,1000)==WAIT_OBJECT_0);
             poll();
-            assert(attempted_start==(i==SECOND_CRASH) && restart_after>GetTickCount64());
+            if(i==CLOSED) {
+                assert(attempted_start && !restart_after && !retry_after && !launched.hProcess);
+                assert(auto_connect && show_hook && timer_interval==30000);
+            } else assert(attempted_start==(i==SECOND_CRASH) && restart_after>GetTickCount64());
             close_dock();
         } else {
             if(i==WINDOW_GONE) {

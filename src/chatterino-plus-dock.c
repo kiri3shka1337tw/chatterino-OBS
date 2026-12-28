@@ -33,6 +33,7 @@
 #define ID_WINDOW_BUTTONS 106
 #define ID_TIMER 1
 #define ID_REDRAW 2
+#define IDLE_INTERVAL 30000
 #define EXTERNAL_MIN_WIDTH 200
 #define CHAT_MIN_HEIGHT 150
 #define PATH_CAP 32768
@@ -80,6 +81,7 @@ static WINDOWPLACEMENT original_placement;
 static wchar_t exe_path[PATH_CAP], config_file[PATH_CAP];
 static DWORD embedded_pid;
 static PROCESS_INFORMATION launched;
+static HWINEVENTHOOK show_hook, move_hook, location_hook, activation_hook;
 static UINT timer_interval;
 static ULONGLONG wait_until;
 static ULONGLONG retry_after;
@@ -200,8 +202,13 @@ static bool dock_awake(void) {
 }
 static void update_timer(void) {
     UINT ms=0;
-    if(registered && !stopping && auto_connect && IsWindow(host))
-        ms=!dock_awake()?15000:embedded_valid()?5000:900;
+    if(registered && !stopping && auto_connect && IsWindow(host)) {
+        if(!dock_awake()) ms=IDLE_INTERVAL;
+        else if(embedded_valid()) ms=5000;
+        else if(show_hook && attempted_start && !wait_until && !retry_after && !launched.hProcess)
+            ms=IDLE_INTERVAL;
+        else ms=900;
+    }
     if(ms==timer_interval) return;
     if(!ms) KillTimer(host,ID_TIMER);
     else if(!SetTimer(host,ID_TIMER,ms,NULL)) return;
@@ -218,7 +225,6 @@ static bool chat_bounds(RECT *r) {
     /* layout() uses a one-pixel placeholder when the dock is collapsed. */
     return GetClientRect(viewport,r) && r->right>1 && r->bottom>=CHAT_MIN_HEIGHT;
 }
-static HWINEVENTHOOK show_hook, move_hook, location_hook, activation_hook;
 static bool poll_queued;
 static void request_poll(void) {
     if(registered && !stopping && auto_connect && !embedded && !poll_queued && IsWindow(host))
@@ -431,7 +437,6 @@ static bool restore_external(void) {
         ShowWindowAsync(w,original_placement.showCmd==SW_SHOWMINIMIZED?SW_RESTORE:original_placement.showCmd);
     }
     stop_tracking();
-    release_launch();
     embedded=NULL; embedded_pid=0;
     compact_mode=false;
     return true;
@@ -481,7 +486,6 @@ static bool dock_window(const struct match *m) {
     stop_tracking();
     move_hook=SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZESTART,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
     location_hook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
-    activation_hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,focus_event,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);
     SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle & ~(WS_EX_APPWINDOW|WS_EX_TOPMOST|WS_EX_WINDOWEDGE));
     /* Recalculate the frame before fit_chat() sizes the client area. */
     if(!SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|
@@ -657,7 +661,9 @@ static void check_chat(void) {
         fit_chat();
         refresh_title(false);
         if(GetParent(embedded)!=viewport && restore_external()) {
-            auto_connect=false; save_config(); set_status(L"Окно отсоединено приложением"); layout();
+            release_launch();
+            retry_after=GetTickCount64()+900;
+            set_status(L"Окно отсоединено приложением"); layout();
         }
         else if(embedded_valid() && !IsWindowVisible(embedded) && !IsHungAppWindow(embedded))
             ShowWindowAsync(embedded,SW_SHOWNOACTIVATE);
@@ -669,7 +675,8 @@ static void check_chat(void) {
     if(!chat_bounds(&bounds)) return;
     struct match m={0}; EnumWindows(find_window,(LPARAM)&m);
     if(m.hwnd) {
-        if(!dock_window(&m) && !retry_after) { stop_tracking(); auto_connect=false; save_config(); }
+        /* The chosen HWND may disappear between enumeration and SetParent. */
+        if(!dock_window(&m) && !retry_after) retry_after=GetTickCount64()+900;
         return;
     }
     if(!attempted_start) {
@@ -682,6 +689,8 @@ static void check_chat(void) {
 }
 static void poll(void) {
     check_chat();
+    if(registered && auto_connect && !stopping && !activation_hook)
+        activation_hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,focus_event,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);
     update_timer();
 }
 static void pick_exe(void) {
@@ -694,6 +703,7 @@ static void pick_exe(void) {
     if(GetOpenFileNameW(&ofn)) {
         if(!valid_file(name)) { set_status(L"Выберите chatterino.exe"); return; }
         if(!restore_external()) return;
+        release_launch();
         wcscpy(exe_path,name);
         retry_after=restart_after=0;
         auto_connect=true; attempted_start=false; wait_until=0; save_config();
@@ -731,8 +741,9 @@ static void focus_chat(void) {
 }
 static void CALLBACK focus_event(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj,LONG child_id,DWORD thread,DWORD time) {
     (void)hook; (void)w; (void)obj; (void)child_id; (void)thread; (void)time;
-    if(event!=EVENT_SYSTEM_FOREGROUND || stopping || !embedded_valid()) return;
-    if(timer_interval==15000 && dock_awake()) {
+    if(event!=EVENT_SYSTEM_FOREGROUND || stopping || !auto_connect) return;
+    if(!embedded_valid()) { request_poll(); return; }
+    if(timer_interval==IDLE_INTERVAL && dock_awake()) {
         update_timer();
         fit_chat();
         queue_chat_redraw();
@@ -828,6 +839,7 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         case ID_DETACH:
             compact_mode=false; layout();
             if(restore_external()) {
+                release_launch();
                 auto_connect=false; save_config(); set_status(L"Chatterino+ отсоединён");
                 update_timer();
                 layout();
@@ -840,7 +852,8 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         poll_queued=false;
         KillTimer(w,ID_TIMER);
         timer_interval=0;
-        if(obs_exiting) close_embedded_chat(); else restore_external();
+        if(obs_exiting) close_embedded_chat();
+        else { restore_external(); release_launch(); }
         if(IsWindow(viewport) && viewport_proc_original)
             SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc_original);
         viewport_proc_original=NULL;

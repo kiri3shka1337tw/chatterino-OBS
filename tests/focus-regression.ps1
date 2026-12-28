@@ -23,12 +23,12 @@ public static class FocusRegressionProbe {
   [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
   [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr child);
-  public static IntPtr FindOwnedChild(IntPtr parent, uint processId) {
+  public static IntPtr FindOwnedChild(IntPtr parent, uint[] processIds) {
     IntPtr found=IntPtr.Zero;
     EnumChildWindows(parent, (hwnd, lParam) => {
       uint owner;
       GetWindowThreadProcessId(hwnd, out owner);
-      if(owner==processId) { found=hwnd; return false; }
+      if(Array.IndexOf(processIds,owner)>=0) { found=hwnd; return false; }
       return true;
     }, IntPtr.Zero);
     return found;
@@ -36,11 +36,13 @@ public static class FocusRegressionProbe {
 }
 '@
 
-$chat=Get-Process -Name chatterino -ErrorAction Stop | Select-Object -First 1
+$chatPids=[uint32[]](Get-Process -Name chatterino -ErrorAction Stop).Id
 $obs=Get-Process -Name obs64 -ErrorAction Stop | Select-Object -First 1
-$chatWindow=[FocusRegressionProbe]::FindOwnedChild($obs.MainWindowHandle,[uint32]$chat.Id)
+$chatWindow=[FocusRegressionProbe]::FindOwnedChild($obs.MainWindowHandle,$chatPids)
 if(!$chatWindow){throw 'Could not find the embedded Chatterino window under OBS.'}
-$expectedPid=if($Expected -eq 'chat'){$chat.Id}else{$obs.Id}
+[uint32]$chatPid=0
+[void][FocusRegressionProbe]::GetWindowThreadProcessId($chatWindow,[ref]$chatPid)
+$expectedPid=if($Expected -eq 'chat'){$chatPid}else{$obs.Id}
 $deadline=(Get-Date).AddSeconds($Seconds)
 $last='OBS did not become foreground.'
 $obsSeen=$false
