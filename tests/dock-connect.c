@@ -141,7 +141,8 @@ int main(int argc,char **argv) {
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, WINDOW_GONE, EXISTING, DETACHED, CLOSED, VANISHED };
+    enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, LATE_WINDOW,
+           WINDOW_GONE, EXISTING, DETACHED, CLOSED, VANISHED };
     for(int i=CRASH;i<=VANISHED;i++) {
         chat=spawn_chat(name,i!=VANISHED,&pi);
         pid=pi.dwProcessId;
@@ -168,9 +169,14 @@ int main(int argc,char **argv) {
             poll();
             assert(!embedded && launched.dwProcessId==pid);
         }
+        if(i==LATE_WINDOW) {
+            wait_until=GetTickCount64()-1;
+            poll();
+            assert(!wait_until && !embedded && launched.dwProcessId==pid);
+        }
         ShowWindow(chat,SW_SHOWNOACTIVATE);
         if(i==EARLY_EXIT) wait_until=GetTickCount64()+30000;
-        else {
+        else if(i!=LATE_WINDOW) {
             poll();
             assert(embedded==chat && embedded_pid==pid);
         }

@@ -540,8 +540,8 @@ static void close_embedded_chat(void) {
         return;
     }
     HWND w=embedded_valid()?embedded:NULL;
-    if(!w && wait_until) {
-        /* OBS can exit between CreateProcess and the first window-show notification. */
+    if(!w) {
+        /* A late window can appear even after the startup deadline has expired. */
         WaitForInputIdle(launched.hProcess,500);
         struct match m={0};
         EnumWindows(find_window,(LPARAM)&m);
@@ -943,7 +943,7 @@ EXPORT bool obs_module_load(void) {
     add_event(frontend_event,NULL);
     request_poll();
     update_timer();
-    log_message("0.1.19: native dock container registered.");
+    log_message("0.1.20: native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
