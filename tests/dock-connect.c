@@ -19,7 +19,7 @@ int main(int argc,char **argv) {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
     instance=GetModuleHandleW(NULL);
     const wchar_t *klass=L"DockTestQWindow";
-    if(argc==2) {
+    if(argc>=2) {
         WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=DefWindowProcW,.lpszClassName=klass};
         assert(RegisterClassW(&wc));
         HWND chat=CreateWindowW(klass,L"",WS_OVERLAPPEDWINDOW,0,0,460,700,NULL,NULL,instance,NULL);
@@ -29,8 +29,11 @@ int main(int argc,char **argv) {
         assert(ready && SetEvent(ready));
         CloseHandle(ready);
         MSG msg;
-        while(IsWindow(chat) && GetMessageW(&msg,NULL,0,0)>0 && msg.message!=WM_TIMER)
+        /* In the exit test the GUI loop outlives the window, as it can in Qt. */
+        while((argc==3 || IsWindow(chat)) && GetMessageW(&msg,NULL,0,0)>0 && msg.message!=WM_TIMER) {
+            if(msg.message==WM_APP+10) return 7;
             DispatchMessageW(&msg);
+        }
         return 0;
     }
     /* A separate desktop and executable path keep this test away from the user's chat. */
@@ -58,7 +61,10 @@ int main(int argc,char **argv) {
     assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
     registered=attempted_start=auto_connect=true;
     poll();
+    assert(timer_interval==900);
     assert(!embedded && !config_file[0] && show_hook);
+    assert(KillTimer(host,ID_TIMER));
+    timer_interval=0;
     /* No periodic timer: a successful attach must come from the show notification. */
     ULONGLONG start=GetTickCount64();
     assert(ShowWindowAsync(chat,SW_SHOWNOACTIVATE));
@@ -66,9 +72,15 @@ int main(int argc,char **argv) {
     ULONGLONG elapsed=GetTickCount64()-start;
     fprintf(stderr,"Visible window attached in %llu ms\n",elapsed);
     assert(embedded==chat && GetParent(chat)==viewport && !show_hook);
+    assert(timer_interval==5000);
+    ShowWindow(host,SW_HIDE);
+    assert(timer_interval==15000);
+    ShowWindow(host,SW_SHOWNOACTIVATE);
+    assert(timer_interval==5000);
     assert(has_chat_window(pid));
     SendMessageW(host,WM_COMMAND,ID_DETACH,0);
     assert(!auto_connect && !GetParent(chat) && !show_hook);
+    assert(!timer_interval);
     ShowWindow(host,SW_HIDE);
     ShowWindow(host,SW_SHOWNOACTIVATE);
     NotifyWinEvent(EVENT_OBJECT_SHOW,chat,OBJID_WINDOW,CHILDID_SELF);
@@ -82,6 +94,7 @@ int main(int argc,char **argv) {
     pump_until(true,600);
     assert(embedded==chat && GetParent(chat)==viewport);
     close_dock();
+    assert(!timer_interval);
     assert(!GetParent(chat) && !host && !config_file[0] && !show_hook);
     ShowWindowAsync(chat,SW_HIDE);
     SetWindowLongPtrW(chat,GWL_EXSTYLE,GetWindowLongPtrW(chat,GWL_EXSTYLE)|WS_EX_TOOLWINDOW);
@@ -95,5 +108,35 @@ int main(int argc,char **argv) {
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    for(int i=0;i<3;i++) {
+        ready=CreateEventW(NULL,TRUE,FALSE,name);
+        swprintf(command,96,L"dock-connect %ls background",name);
+        assert(ready && CreateProcessW(exe_path,command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi));
+        assert(WaitForSingleObject(ready,4000)==WAIT_OBJECT_0);
+        CloseHandle(ready);
+        chat=FindWindowW(klass,NULL);
+        assert(chat && GetWindowThreadProcessId(chat,&pid) && pid==pi.dwProcessId);
+        assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
+        registered=attempted_start=auto_connect=true;
+        stopping=false;
+        launched=pi;
+        struct match m={.hwnd=chat,.pid=pid};
+        assert(dock_window(&m));
+        HANDLE child=OpenProcess(SYNCHRONIZE,FALSE,pid);
+        assert(child);
+        if(i<2) {
+            assert(PostMessageW(chat,WM_APP+10,0,0));
+            pump_until(false,1500);
+            assert(WaitForSingleObject(child,1000)==WAIT_OBJECT_0);
+            poll();
+            assert(attempted_start==(i==1) && restart_after>GetTickCount64());
+            close_dock();
+        } else {
+            frontend_event(EVENT_EXIT,NULL);
+            assert(WaitForSingleObject(child,1500)==WAIT_OBJECT_0);
+        }
+        assert(!launched.hProcess && !launched.hThread && !timer_interval);
+        CloseHandle(child);
+    }
     puts("PASS: window show, manual detach, dock show without timer, unload");
 }
