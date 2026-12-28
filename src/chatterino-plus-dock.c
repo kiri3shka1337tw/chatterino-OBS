@@ -168,7 +168,7 @@ static BOOL CALLBACK find_window(HWND w,LPARAM data) {
     if(GetWindow(w,GW_OWNER) ||
        (GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)) return TRUE;
     DWORD pid=0; GetWindowThreadProcessId(w,&pid);
-    if(!pid || pid==GetCurrentProcessId()) return TRUE;
+    if(!pid || pid==GetCurrentProcessId() || (launched.hProcess && pid!=launched.dwProcessId)) return TRUE;
     bool visible=IsWindowVisible(w)!=0;
     if(!visible && m->visible) return TRUE;
     wchar_t klass[128], title[256];
@@ -361,29 +361,6 @@ static void stop_tracking(void) {
     if(IsWindow(toggle_button)) ShowWindow(toggle_button,SW_HIDE);
     if(IsWindow(host)) KillTimer(host,ID_REDRAW);
 }
-static bool has_chat_window(DWORD pid);
-static void close_embedded_chat(void) {
-    HWND w=embedded;
-    stop_tracking();
-    if(embedded_valid() && GetParent(w)==viewport) {
-        bool owned=launched.hProcess && launched.dwProcessId==embedded_pid &&
-                   GetWindowThreadProcessId(w,NULL)==launched.dwThreadId;
-        DWORD_PTR result;
-        /* Allow synchronous replies from the child while it destroys its HWND. */
-        if(IsHungAppWindow(w) || !SendMessageTimeoutW(w,WM_CLOSE,0,0,
-             SMTO_ABORTIFHUNG,500,&result))
-            log_message("Chat close request timed out.");
-        /* Qt can destroy the last window while its event loop keeps running. */
-        if(owned && WaitForSingleObject(launched.hProcess,300)==WAIT_TIMEOUT &&
-           !has_chat_window(embedded_pid) && WaitForSingleObject(launched.hThread,0)==WAIT_TIMEOUT) {
-            if(!PostThreadMessageW(launched.dwThreadId,WM_QUIT,0,0) ||
-               WaitForSingleObject(launched.hProcess,300)!=WAIT_OBJECT_0)
-                log_message("Chat has not exited yet; no forced termination.");
-        }
-    }
-    release_launch();
-    embedded=NULL; embedded_pid=0; compact_mode=false;
-}
 static void fit_chat(void) {
     RECT v,outer,client;
     if(!embedded_valid() || GetParent(embedded)!=viewport || !chat_bounds(&v)
@@ -469,7 +446,7 @@ static bool dock_window(const struct match *m) {
     if(embedded_valid()) return true;
     DWORD pid=0;
     GetWindowThreadProcessId(w,&pid);
-    if(!pid || pid!=m->pid) return false;
+    if(!pid || pid!=m->pid || (launched.hProcess && pid!=launched.dwProcessId)) return false;
     RECT v;
     if(!chat_bounds(&v)) {
         retry_after=GetTickCount64()+900;
@@ -501,7 +478,6 @@ static bool dock_window(const struct match *m) {
         status_error(L"Не удалось встроить окно",error); return false;
     }
     embedded=w; embedded_pid=m->pid;
-    if(launched.dwProcessId!=embedded_pid) release_launch();
     stop_tracking();
     move_hook=SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZESTART,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
     location_hook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,NULL,chat_event,pid,0,WINEVENT_OUTOFCONTEXT);
@@ -552,6 +528,41 @@ static bool has_chat_window(DWORD pid) {
     /* A hidden Qt window, tray icon or chat docked in another OBS still counts. */
     struct match m={.pid=pid};
     return !EnumWindows(check_chat_tree,(LPARAM)&m);
+}
+static void close_embedded_chat(void) {
+    stop_tracking();
+    if(!launched.hProcess) {
+        restore_external();
+        return;
+    }
+    HWND w=embedded_valid()?embedded:NULL;
+    if(!w && wait_until) {
+        /* OBS can exit between CreateProcess and the first window-show notification. */
+        WaitForInputIdle(launched.hProcess,500);
+        struct match m={0};
+        EnumWindows(find_window,(LPARAM)&m);
+        w=m.hwnd;
+    }
+    if(WaitForSingleObject(launched.hProcess,0)==WAIT_TIMEOUT) {
+        DWORD pid=0;
+        DWORD thread=w?GetWindowThreadProcessId(w,&pid):0;
+        if(thread && pid==launched.dwProcessId && (w!=embedded || GetParent(w)==viewport)) {
+            DWORD_PTR result;
+            /* Allow synchronous replies from the child while it destroys its HWND. */
+            if(IsHungAppWindow(w) || !SendMessageTimeoutW(w,WM_CLOSE,0,0,SMTO_ABORTIFHUNG,500,&result))
+                log_message("Chat close request timed out.");
+        }
+        /* Qt may have lost its last window before OBS even started closing. */
+        if((!thread || thread==launched.dwThreadId) &&
+           WaitForSingleObject(launched.hProcess,w?300:0)==WAIT_TIMEOUT &&
+           !has_chat_window(launched.dwProcessId) && WaitForSingleObject(launched.hThread,0)==WAIT_TIMEOUT) {
+            if(!PostThreadMessageW(launched.dwThreadId,WM_QUIT,0,0) ||
+               WaitForSingleObject(launched.hProcess,300)!=WAIT_OBJECT_0)
+                log_message("Chat has not exited yet; no forced termination.");
+        }
+    }
+    release_launch();
+    embedded=NULL; embedded_pid=0; compact_mode=false;
 }
 static bool recently_started(DWORD pid) {
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);

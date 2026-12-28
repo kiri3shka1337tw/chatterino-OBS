@@ -4,6 +4,27 @@
 #include <assert.h>
 #include <stdio.h>
 
+static const wchar_t klass[]=L"DockTestQWindow";
+
+static HWND spawn_chat(wchar_t *desktop,bool background,PROCESS_INFORMATION *pi) {
+    static int sequence;
+    wchar_t event[80],command[120];
+    swprintf(event,80,L"%ls-%d",desktop,++sequence);
+    swprintf(command,120,L"dock-connect %ls%ls",event,background?L" background":L"");
+    HANDLE ready=CreateEventW(NULL,TRUE,FALSE,event);
+    STARTUPINFOW si={.cb=sizeof(si),.lpDesktop=desktop};
+    assert(ready && CreateProcessW(exe_path,command,NULL,NULL,FALSE,0,NULL,NULL,&si,pi));
+    assert(WaitForSingleObject(ready,4000)==WAIT_OBJECT_0);
+    CloseHandle(ready);
+    HWND chat=NULL;
+    DWORD pid;
+    do {
+        chat=FindWindowExW(NULL,chat,klass,NULL);
+        assert(chat && GetWindowThreadProcessId(chat,&pid));
+    } while(pid!=pi->dwProcessId);
+    return chat;
+}
+
 static void pump_until(bool attached, DWORD timeout) {
     ULONGLONG end=GetTickCount64()+timeout;
     while(embedded_valid()!=attached) {
@@ -18,7 +39,6 @@ static void pump_until(bool attached, DWORD timeout) {
 int main(int argc,char **argv) {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
     instance=GetModuleHandleW(NULL);
-    const wchar_t *klass=L"DockTestQWindow";
     if(argc>=2) {
         WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=DefWindowProcW,.lpszClassName=klass};
         assert(RegisterClassW(&wc));
@@ -37,22 +57,14 @@ int main(int argc,char **argv) {
         return 0;
     }
     /* A separate desktop and executable path keep this test away from the user's chat. */
-    wchar_t name[64],command[96];
+    wchar_t name[64];
     swprintf(name,64,L"DockConnect%lu",GetCurrentProcessId());
-    swprintf(command,96,L"dock-connect %ls",name);
     HDESK desktop=CreateDesktopW(name,NULL,NULL,0,GENERIC_ALL,NULL);
     assert(desktop && SetThreadDesktop(desktop));
-    HANDLE ready=CreateEventW(NULL,TRUE,FALSE,name);
-    assert(ready);
     assert(GetModuleFileNameW(NULL,exe_path,PATH_CAP));
-    STARTUPINFOW si={.cb=sizeof(si),.lpDesktop=name};
     PROCESS_INFORMATION pi;
-    assert(CreateProcessW(exe_path,command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi));
-    assert(WaitForSingleObject(ready,4000)==WAIT_OBJECT_0);
-    CloseHandle(ready);
-    HWND chat=FindWindowW(klass,NULL);
-    DWORD pid;
-    assert(chat && GetWindowThreadProcessId(chat,&pid) && pid==pi.dwProcessId);
+    HWND chat=spawn_chat(name,false,&pi);
+    DWORD pid=pi.dwProcessId;
     /* A hidden main window still belongs to a usable instance, unlike a leftover tooltip. */
     assert(has_chat_window(pid));
     assert(executable_running(&wait_until) && !wait_until);
@@ -108,35 +120,61 @@ int main(int argc,char **argv) {
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    for(int i=0;i<3;i++) {
-        ready=CreateEventW(NULL,TRUE,FALSE,name);
-        swprintf(command,96,L"dock-connect %ls background",name);
-        assert(ready && CreateProcessW(exe_path,command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi));
-        assert(WaitForSingleObject(ready,4000)==WAIT_OBJECT_0);
-        CloseHandle(ready);
-        chat=FindWindowW(klass,NULL);
-        assert(chat && GetWindowThreadProcessId(chat,&pid) && pid==pi.dwProcessId);
+    enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, WINDOW_GONE, EXISTING, DETACHED };
+    for(int i=CRASH;i<=DETACHED;i++) {
+        chat=spawn_chat(name,true,&pi);
+        pid=pi.dwProcessId;
         assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
         registered=attempted_start=auto_connect=true;
-        stopping=false;
-        launched=pi;
-        struct match m={.hwnd=chat,.pid=pid};
-        assert(dock_window(&m));
+        stopping=obs_exiting=false;
+        wait_until=retry_after=0;
+        if(i!=EXISTING) launched=pi;
+        PROCESS_INFORMATION other={0};
+        HWND second=NULL;
+        if(i==TWO_CHATS) {
+            second=spawn_chat(name,false,&other);
+            assert(SetWindowPos(second,NULL,0,0,800,900,SWP_SHOWWINDOW|SWP_NOACTIVATE));
+            poll();
+            assert(!embedded && launched.dwProcessId==pid);
+        }
+        ShowWindow(chat,SW_SHOWNOACTIVATE);
+        if(i==EARLY_EXIT) wait_until=GetTickCount64()+30000;
+        else {
+            poll();
+            assert(embedded==chat && embedded_pid==pid);
+        }
         HANDLE child=OpenProcess(SYNCHRONIZE,FALSE,pid);
         assert(child);
-        if(i<2) {
+        if(i==CRASH || i==SECOND_CRASH) {
             assert(PostMessageW(chat,WM_APP+10,0,0));
             pump_until(false,1500);
             assert(WaitForSingleObject(child,1000)==WAIT_OBJECT_0);
             poll();
-            assert(attempted_start==(i==1) && restart_after>GetTickCount64());
+            assert(attempted_start==(i==SECOND_CRASH) && restart_after>GetTickCount64());
             close_dock();
         } else {
+            if(i==WINDOW_GONE) {
+                assert(PostMessageW(chat,WM_CLOSE,0,0));
+                pump_until(false,1000);
+                poll();
+                assert(!embedded && WaitForSingleObject(child,0)==WAIT_TIMEOUT);
+            }
+            if(i==DETACHED) SendMessageW(host,WM_COMMAND,ID_DETACH,0);
             frontend_event(EVENT_EXIT,NULL);
+            if(i==TWO_CHATS) {
+                assert(IsWindow(second) && !GetParent(second) && PostMessageW(second,WM_CLOSE,0,0));
+                assert(WaitForSingleObject(other.hProcess,1500)==WAIT_OBJECT_0);
+                CloseHandle(other.hProcess);
+                CloseHandle(other.hThread);
+            }
+            if(i==EXISTING || i==DETACHED) {
+                assert(IsWindow(chat) && !GetParent(chat) && PostThreadMessageW(pi.dwThreadId,WM_QUIT,0,0));
+                if(i==EXISTING) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+            }
             assert(WaitForSingleObject(child,1500)==WAIT_OBJECT_0);
         }
         assert(!launched.hProcess && !launched.hThread && !timer_interval);
         CloseHandle(child);
     }
-    puts("PASS: window show, manual detach, dock show without timer, unload");
+    puts("PASS: show, detach, two processes, crash recovery, early exit, lost window and external chat");
 }
