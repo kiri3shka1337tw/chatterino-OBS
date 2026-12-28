@@ -15,7 +15,7 @@
 
 - Windows 10 или 11, x64.
 - OBS Studio 33.0.3 или совместимая версия ветки 33.0.x, patch 3 или новее.
-- Установленный [Chatterino+](https://chat.eblo.id/chatterino).
+- Установленный [Chatterino+](https://chat.eblo.id/sub?ref=kiri3shka1337).
 
 ## Установка
 
