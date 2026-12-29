@@ -24,6 +24,7 @@
 #include <wchar.h>
 
 #define EXPORT __declspec(dllexport)
+#define DOCK_VERSION "0.1.21"
 #define ID_DOCK "chatterino-plus-dock.v1"
 #define ID_ATTACH 101
 #define ID_PICK 102
@@ -911,10 +912,43 @@ static void close_dock(void) {
     if(registered && remove_dock) { registered=false; remove_dock(ID_DOCK); }
     if(IsWindow(host)) DestroyWindow(host);
 }
+static void check_updates_on_exit(void) {
+    if(!module_ptr || !config_file[0] || !GetPrivateProfileIntW(L"Dock",L"AutoUpdate",1,config_file)) return;
+    wchar_t common[MAX_PATH],installed[PATH_CAP],expected[PATH_CAP],system[MAX_PATH],ps[MAX_PATH+64];
+    if(FAILED(SHGetFolderPathW(NULL,CSIDL_COMMON_APPDATA,NULL,SHGFP_TYPE_CURRENT,common))) return;
+    swprintf(expected,PATH_CAP,L"%ls\\obs-studio\\plugins\\chatterino-plus-dock\\chatterino-plus-dock.dll",common);
+    DWORD len=GetModuleFileNameW(instance,installed,PATH_CAP);
+    if(!len || len>=PATH_CAP || _wcsicmp(installed,expected)) return;
+    UINT size=GetSystemDirectoryW(system,MAX_PATH);
+    if(!size || size>=MAX_PATH) return;
+    swprintf(ps,MAX_PATH+64,L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe",system);
+    /* Only the script built into this DLL runs. No downloaded commands or user paths. */
+    static const char script[]={
+        #embed "update.ps1" suffix(,)
+        0
+    };
+    wchar_t command[PATH_CAP];
+    int n=swprintf(command,PATH_CAP,
+        L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Command \"& {\n%hs\n} %lu '%hs'\"",
+        ps,script,GetCurrentProcessId(),DOCK_VERSION);
+    if(n<=0 || n>=PATH_CAP) return;
+    STARTUPINFOW si={sizeof(si)};
+    PROCESS_INFORMATION process;
+    if(!CreateProcessW(ps,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,system,&si,&process)) {
+        log_message("Could not start the GitHub update check.");
+        return;
+    }
+    release_process(&process);
+    log_message("Scheduled a GitHub update check after OBS exits.");
+}
 static void frontend_event(int event,void *unused) {
     (void)unused;
     if(event==EVENT_FINISHED_LOADING) request_poll();
-    else if(event==EVENT_EXIT) { obs_exiting=true; close_dock(); }
+    else if(event==EVENT_EXIT && !obs_exiting) {
+        obs_exiting=true;
+        close_dock();
+        check_updates_on_exit();
+    }
 }
 EXPORT void obs_module_set_pointer(void *p) { module_ptr=p; }
 EXPORT uint32_t obs_module_ver(void) { return OBS_33_0_3; }
@@ -982,7 +1016,7 @@ EXPORT bool obs_module_load(void) {
     add_event(frontend_event,NULL);
     request_poll();
     update_timer();
-    log_message("0.1.20: native dock container registered.");
+    log_message(DOCK_VERSION ": native dock container registered.");
     return true;
 }
 EXPORT void obs_module_unload(void) {
