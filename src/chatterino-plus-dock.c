@@ -18,13 +18,12 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <wchar.h>
 
 #define EXPORT __declspec(dllexport)
-#define DOCK_VERSION "0.1.21"
+#define DOCK_VERSION "0.1.24"
 #define ID_DOCK "chatterino-plus-dock.v1"
 #define ID_ATTACH 101
 #define ID_PICK 102
@@ -37,11 +36,13 @@
 #define IDLE_INTERVAL 30000
 #define EXTERNAL_MIN_WIDTH 200
 #define CHAT_MIN_HEIGHT 150
+#define CONTROL_HEIGHT 76
 #define PATH_CAP 32768
 #define EVENT_EXIT 17
 #define EVENT_FINISHED_LOADING 26
 #define OBS_33_0_3 ((33u << 24) | 3u)
 #define MSG_POLL (WM_APP + 1)
+#define MSG_FOCUS (WM_APP + 2)
 
 typedef void (*event_cb)(int,void *);
 typedef void *(*get_main_handle_fn)(void);
@@ -79,8 +80,8 @@ static WNDPROC viewport_proc_original;
 static LONG_PTR original_style, original_exstyle;
 static HWND original_parent;
 static WINDOWPLACEMENT original_placement;
-static wchar_t exe_path[PATH_CAP], config_file[PATH_CAP];
-static DWORD embedded_pid;
+static wchar_t exe_path[PATH_CAP], config_file[PATH_CAP], update_status_path[PATH_CAP];
+static DWORD embedded_pid, independent_pid;
 static PROCESS_INFORMATION launched, retiring;
 static HWINEVENTHOOK show_hook, move_hook, location_hook, activation_hook;
 static UINT timer_interval;
@@ -153,14 +154,18 @@ static void load_config(void) {
     if(!get_config_path || !obs_free) return;
     char *dir=get_config_path(module_ptr,"");
     if(!dir) return;
-    wchar_t wide[PATH_CAP];
-    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,dir,-1,wide,PATH_CAP);
+    wchar_t path[PATH_CAP],wide[PATH_CAP];
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,dir,-1,path,PATH_CAP);
     obs_free(dir);
-    if(n<=1 || n>=PATH_CAP-32) return;
-    for(wchar_t *p=wide;*p;p++) if(*p==L'/') *p=L'\\';
+    if(n<=1) return;
+    /* Portable OBS returns a relative path. The shell and INI APIs need an absolute one. */
+    DWORD len=GetFullPathNameW(path,PATH_CAP,wide,NULL);
+    if(!len || len>=PATH_CAP-32) return;
     int err=SHCreateDirectoryExW(NULL,wide,NULL);
     if(err!=ERROR_SUCCESS && err!=ERROR_ALREADY_EXISTS) return;
     swprintf(config_file,PATH_CAP,L"%ls%lsdock.ini",wide,
+      (wide[wcslen(wide)-1]==L'\\')?L"":L"\\");
+    swprintf(update_status_path,PATH_CAP,L"%ls%lsupdate-status.txt",wide,
       (wide[wcslen(wide)-1]==L'\\')?L"":L"\\");
     /* Start new INI files in UTF-16LE so paths with Cyrillic survive. */
     HANDLE ini=CreateFileW(config_file,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
@@ -201,6 +206,21 @@ static bool embedded_valid(void) {
     DWORD pid=0;
     if(!embedded || !IsWindow(embedded)) return false;
     GetWindowThreadProcessId(embedded,&pid); return pid==embedded_pid;
+}
+/* A process handle we created proves ownership and stays valid across PID reuse.
+ * An existing/previously detached process must keep its independent HWND. */
+static bool owned_chat_pid(DWORD pid) {
+    return pid && launched.hProcess && launched.dwProcessId==pid &&
+        GetProcessId(launched.hProcess)==pid && WaitForSingleObject(launched.hProcess,0)==WAIT_TIMEOUT;
+}
+static void independent_chat(DWORD pid) {
+    if(pid!=independent_pid) {
+        log_message("No dock-owned window. Existing chat left independent.");
+        independent_pid=pid;
+    }
+    attempted_start=true;
+    wait_until=retry_after=0;
+    set_status(L"В доке нет чата. Нажмите «Подключить» для повторного запуска.");
 }
 static bool dock_awake(void) {
     return IsWindowVisible(host) && !IsIconic(GetAncestor(host,GA_ROOT));
@@ -403,14 +423,14 @@ static void layout(void) {
     if(!IsWindow(host)) return;
     RECT r; GetClientRect(host,&r);
     bool compact=compact_mode && embedded_valid();
-    int w=r.right,h=r.bottom, by=4, top=compact?0:58;
+    int w=r.right,h=r.bottom, by=4, top=compact?0:CONTROL_HEIGHT;
     int a=w>=330?96:(w-16)/3; if(a<1)a=1;
     if(!compact) {
         SetWindowTextW(attach_button,embedded_valid()?L"Скрыть":L"Подключить");
         MoveWindow(attach_button,4,by,a,27,TRUE);
         MoveWindow(pick_button,8+a,by,a,27,TRUE);
         MoveWindow(detach_button,12+2*a,by,a,27,TRUE);
-        MoveWindow(status_label,5,35,w>10?w-10:1,20,TRUE);
+        MoveWindow(status_label,5,35,w>10?w-10:1,38,TRUE);
     }
     int show=compact?SW_HIDE:SW_SHOWNOACTIVATE;
     ShowWindow(attach_button,show);
@@ -422,24 +442,45 @@ static void layout(void) {
     fit_chat();
     queue_chat_redraw();
 }
+static bool responsive(HWND w);
 static bool restore_external(void) {
     HWND w=embedded;
     if(embedded_valid()) {
-        if(IsHungAppWindow(w)) {
-            set_status(L"Чат не отвечает. Повторите отсоединение позже.");
-            return false;
+        /* Detaching is mandatory; cosmetic restoration must never block cleanup.
+         * SetParent has no timeout API, so only try after a bounded response probe. */
+        bool was_child=IsChild(host,w)!=0;
+        if(was_child) {
+            DWORD error=0;
+            for(int attempt=0;attempt<2 && embedded_valid() && IsChild(host,w);attempt++) {
+                if(!responsive(w)) { error=ERROR_TIMEOUT; continue; }
+                HWND parent=IsWindow(original_parent)?original_parent:NULL;
+                SetLastError(0);
+                (void)SetParent(w,parent);
+                error=GetLastError();
+            }
+            if(embedded_valid() && IsChild(host,w)) {
+                log_message("Could not safely detach chat; leaving dock intact.");
+                status_error(L"Не удалось отсоединить чат",error?error:ERROR_INVALID_WINDOW_HANDLE);
+                return false;
+            }
         }
-        /* Detach first, then restore original top-level style and geometry. */
-        if(GetParent(w)!=original_parent && !SetParent(w,original_parent) && GetParent(w)!=original_parent) {
-            status_error(L"Ошибка отсоединения",GetLastError());
-            return false;
+        /* If the application moved itself into another container, don't steal it back. */
+        if(embedded_valid() && (was_child || GetParent(w)==original_parent || !GetParent(w))) {
+            if(responsive(w)) {
+                SetLastError(0);
+                if(!SetWindowLongPtrW(w,GWL_STYLE,original_style) && GetLastError())
+                    log_message("Could not restore chat window style after detach.");
+                SetLastError(0);
+                if(!SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle) && GetLastError())
+                    log_message("Could not restore chat extended style after detach.");
+                if(!SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS))
+                    log_message("Could not restore chat frame after detach.");
+                original_placement.flags|=WPF_ASYNCWINDOWPLACEMENT;
+                if(!SetWindowPlacement(w,&original_placement))
+                    log_message("Could not restore chat placement after detach.");
+                ShowWindowAsync(w,original_placement.showCmd==SW_SHOWMINIMIZED?SW_RESTORE:original_placement.showCmd);
+            } else log_message("Chat detached; cosmetic restoration skipped because it is not responding.");
         }
-        SetWindowLongPtrW(w,GWL_STYLE,original_style);
-        SetWindowLongPtrW(w,GWL_EXSTYLE,original_exstyle);
-        SetWindowPos(w,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS);
-        original_placement.flags|=WPF_ASYNCWINDOWPLACEMENT;
-        SetWindowPlacement(w,&original_placement);
-        ShowWindowAsync(w,original_placement.showCmd==SW_SHOWMINIMIZED?SW_RESTORE:original_placement.showCmd);
     }
     stop_tracking();
     embedded=NULL; embedded_pid=0;
@@ -456,7 +497,7 @@ static bool dock_window(const struct match *m) {
     if(embedded_valid()) return true;
     DWORD pid=0;
     GetWindowThreadProcessId(w,&pid);
-    if(!pid || pid!=m->pid || (launched.hProcess && pid!=launched.dwProcessId)) return false;
+    if(pid!=m->pid || !owned_chat_pid(pid)) return false;
     RECT v;
     if(!chat_bounds(&v)) {
         retry_after=GetTickCount64()+900;
@@ -468,6 +509,9 @@ static bool dock_window(const struct match *m) {
         set_status(L"Чат не отвечает. Повтор через 3 с.");
         return false;
     }
+    /* Revalidate ownership immediately before changing any window state. */
+    DWORD current_pid=0;
+    if(!GetWindowThreadProcessId(w,&current_pid) || current_pid!=pid || !owned_chat_pid(pid)) return false;
     original_style=GetWindowLongPtrW(w,GWL_STYLE);
     original_exstyle=GetWindowLongPtrW(w,GWL_EXSTYLE);
     original_parent=GetParent(w);
@@ -561,16 +605,13 @@ static void retire_windowless_chat(void) {
     launched=(PROCESS_INFORMATION){0};
     quit_windowless(&retiring,0);
 }
-static void close_embedded_chat(void) {
+static bool close_embedded_chat(void) {
     stop_tracking();
     if(retiring.hProcess) {
         quit_windowless(&retiring,300);
         release_process(&retiring);
     }
-    if(!launched.hProcess) {
-        restore_external();
-        return;
-    }
+    if(!launched.hProcess) return restore_external();
     HWND w=embedded_valid()?embedded:NULL;
     if(!w) {
         /* A late window can appear even after the startup deadline has expired. */
@@ -593,41 +634,11 @@ static void close_embedded_chat(void) {
            WaitForSingleObject(launched.hProcess,w?300:0)==WAIT_TIMEOUT)
             quit_windowless(&launched,300);
     }
+    /* A close request may be refused or time out (including close-to-tray).
+     * If its HWND survives, detach it before destroying our container. */
+    if(!restore_external()) return false;
     release_process(&launched);
-    embedded=NULL; embedded_pid=0; compact_mode=false;
-}
-static bool recently_started(DWORD pid) {
-    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
-    if(!process) return true;
-    FILETIME created,exit_time,kernel,user,now;
-    BOOL ok=GetProcessTimes(process,&created,&exit_time,&kernel,&user);
-    CloseHandle(process);
-    if(!ok) return true;
-    GetSystemTimeAsFileTime(&now);
-    ULARGE_INTEGER start={.LowPart=created.dwLowDateTime,.HighPart=created.dwHighDateTime};
-    ULARGE_INTEGER current={.LowPart=now.dwLowDateTime,.HighPart=now.dwHighDateTime};
-    return current.QuadPart<start.QuadPart+20000000ULL; /* 2 seconds in FILETIME ticks */
-}
-static bool executable_running(ULONGLONG *recheck) {
-    bool first_check=!*recheck;
-    *recheck=0;
-    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-    if(snapshot==INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W entry={sizeof(entry)}; bool found=false;
-    const wchar_t *name=wcsrchr(exe_path,L'\\')+1;
-    if(Process32FirstW(snapshot,&entry)) do {
-        if(entry.th32ProcessID==GetCurrentProcessId() || _wcsicmp(entry.szExeFile,name)) continue;
-        wchar_t path[PATH_CAP];
-        DWORD pid=entry.th32ProcessID;
-        if(!get_process_path(pid,path) || _wcsicmp(path,exe_path)) continue;
-        if(has_chat_window(pid)) { *recheck=0; found=true; break; }
-        /* Allow one startup grace period. A windowless helper can use the same EXE. */
-        if(first_check && recently_started(pid)) {
-            *recheck=GetTickCount64()+500;
-            found=true;
-        }
-    } while(Process32NextW(snapshot,&entry));
-    CloseHandle(snapshot); return found;
+    return true;
 }
 static void start_executable(void) {
     if(launched.hProcess && WaitForSingleObject(launched.hProcess,0)!=WAIT_OBJECT_0) {
@@ -638,11 +649,6 @@ static void start_executable(void) {
     if(!valid_file(exe_path) && !installed_path(exe_path,NULL)) {
         exe_path[0]=0;
         set_status(L"Укажите EXE Chatterino+");
-        return;
-    }
-    if(executable_running(&wait_until)) {
-        if(wait_until) attempted_start=false;
-        set_status(wait_until?L"Ожидание окна Chatterino+":L"Откройте окно Chatterino+ из трея");
         return;
     }
     wchar_t command[PATH_CAP], working[PATH_CAP];
@@ -703,17 +709,37 @@ static void check_chat(void) {
     retry_after=0;
     RECT bounds;
     if(!chat_bounds(&bounds)) return;
+    /* A separate chat never satisfies a launch request. Search only after
+     * CreateProcess has established which PID belongs to this dock. */
+    if(!attempted_start) {
+        attempted_start=true;
+        independent_pid=0;
+        start_executable();
+        return;
+    }
     struct match m={0}; EnumWindows(find_window,(LPARAM)&m);
     if(m.hwnd) {
+        /* Never reparent a borrowed top-level HWND: if SetParent later fails or
+         * its GUI thread hangs, OBS teardown can leave it an invisible child. */
+        DWORD pid=0;
+        if(!GetWindowThreadProcessId(m.hwnd,&pid) || pid!=m.pid) {
+            retry_after=GetTickCount64()+900;
+            return;
+        }
+        if(!owned_chat_pid(pid)) {
+            independent_chat(pid);
+            return;
+        }
+        independent_pid=0;
         /* The chosen HWND may disappear between enumeration and SetParent. */
         if(!dock_window(&m) && !retry_after) retry_after=GetTickCount64()+900;
         return;
     }
-    if(!attempted_start) {
-        if(GetTickCount64()<wait_until) return;
-        attempted_start=true;
-        start_executable();
-    } else if(wait_until && GetTickCount64()>wait_until) {
+    if(independent_pid) {
+        independent_pid=0;
+        set_status(L"Нажмите «Подключить» для запуска чата в доке.");
+    }
+    if(wait_until && GetTickCount64()>wait_until) {
         wait_until=0; set_status(L"Откройте чат из трея или проверьте путь");
     }
 }
@@ -780,7 +806,15 @@ static void CALLBACK focus_event(HWINEVENTHOOK hook,DWORD event,HWND w,LONG obj,
         fit_chat();
         queue_chat_redraw();
     }
-    if(GetParent(embedded)==viewport && cursor_over_chat()) focus_chat();
+    /* Activation by Alt+Tab must not redirect keyboard input based on mouse position. */
+}
+static bool mouse_button_down(UINT msg) {
+    return msg==WM_LBUTTONDOWN || msg==WM_MBUTTONDOWN ||
+           msg==WM_RBUTTONDOWN || msg==WM_XBUTTONDOWN;
+}
+static void request_chat_focus(void) {
+    if(!stopping && cursor_over_chat())
+        PostMessageW(host,MSG_FOCUS,(WPARAM)embedded,0);
 }
 static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_CTLCOLORSTATIC && ((HWND)lp==title_cover || (HWND)lp==buttons_cover)) {
@@ -805,13 +839,12 @@ static LRESULT CALLBACK viewport_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         if(item->itemState&ODS_FOCUS) DrawFocusRect(item->hDC,&item->rcItem);
         return TRUE;
     }
-    if(msg==WM_MOUSEACTIVATE && cursor_over_chat()) return MA_ACTIVATE;
-    if(msg==WM_PARENTNOTIFY) {
-        UINT event=LOWORD(wp);
-        if((event==WM_LBUTTONDOWN || event==WM_MBUTTONDOWN ||
-            event==WM_RBUTTONDOWN || event==WM_XBUTTONDOWN) && cursor_over_chat())
-            focus_chat();
+    if(msg==WM_MOUSEACTIVATE && cursor_over_chat()) {
+        if(mouse_button_down(HIWORD(lp))) request_chat_focus();
+        return MA_ACTIVATE;
     }
+    if(msg==WM_PARENTNOTIFY && mouse_button_down(LOWORD(wp)))
+        request_chat_focus();
     if(msg==WM_COMMAND && LOWORD(wp)==ID_TOGGLE)
         return SendMessageW(host,msg,wp,lp);
     return CallWindowProcW(viewport_proc_original,w,msg,wp,lp);
@@ -860,6 +893,9 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_DPICHANGED: queue_chat_redraw(); return 0;
     case MSG_POLL: poll_queued=false; poll(); return 0;
+    case MSG_FOCUS:
+        if(!stopping && (HWND)wp==embedded) focus_chat();
+        return 0;
     case WM_COMMAND:
         if(HIWORD(wp)==BN_CLICKED) { switch(LOWORD(wp)) {
         case ID_ATTACH:
@@ -891,8 +927,12 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         poll_queued=false;
         KillTimer(w,ID_TIMER);
         timer_interval=0;
-        if(obs_exiting) close_embedded_chat();
-        else { restore_external(); release_process(&launched); release_process(&retiring); }
+        /* This can also be called by Qt independently of close_dock(). */
+        if(obs_exiting) {
+            if(!close_embedded_chat()) log_message("Host destroyed before the chat could be detached.");
+        } else if(!restore_external()) log_message("Host destroyed before the chat could be detached.");
+        release_process(&launched);
+        release_process(&retiring);
         if(IsWindow(viewport) && viewport_proc_original)
             SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc_original);
         viewport_proc_original=NULL;
@@ -900,17 +940,46 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     }
     return DefWindowProcW(w,msg,wp,lp);
 }
-static void close_dock(void) {
+static bool close_dock(void) {
     stopping=true;
     stop_tracking();
     if(IsWindow(host)) KillTimer(host,ID_TIMER);
     timer_interval=0;
-    if(obs_exiting) close_embedded_chat();
-    else if(IsWindow(host)) restore_external();
+    bool detached=obs_exiting?close_embedded_chat():restore_external();
+    if(!detached || (embedded_valid() && IsChild(host,embedded))) {
+        log_message("Dock cleanup deferred; chat is still attached.");
+        return false;
+    }
     release_process(&launched);
     release_process(&retiring);
     if(registered && remove_dock) { registered=false; remove_dock(ID_DOCK); }
     if(IsWindow(host)) DestroyWindow(host);
+    return true;
+}
+static void log_update_status(void) {
+    if(!update_status_path[0]) return;
+    HANDLE file=CreateFileW(update_status_path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE) return;
+    char message[2048];
+    DWORD bytes=0;
+    BOOL ok=ReadFile(file,message,sizeof(message)-1,&bytes,NULL);
+    CloseHandle(file);
+    if(!ok || !bytes) return;
+    for(DWORD i=0;i<bytes;i++) if((unsigned char)message[i]<32) message[i]=' ';
+    message[bytes]=0;
+    if(obs_log) obs_log(300,"[Chatterino+ Dock] Previous update: %s",message);
+}
+/* Windows filenames cannot contain a double quote. Escape apostrophes for the
+ * PowerShell single-quoted literal, including user/profile paths. */
+static bool ps_literal(wchar_t *out,size_t cap,const wchar_t *path) {
+    size_t i=0;
+    for(;*path;path++) {
+        if(*path==L'"' || *path<32 || i+(*path==L'\''?2u:1u)>=cap) return false;
+        out[i++]=*path;
+        if(*path==L'\'') out[i++]=*path;
+    }
+    out[i]=0; return true;
 }
 static void check_updates_on_exit(void) {
     if(!module_ptr || !config_file[0] || !GetPrivateProfileIntW(L"Dock",L"AutoUpdate",1,config_file)) return;
@@ -927,10 +996,11 @@ static void check_updates_on_exit(void) {
         #embed "update.ps1" suffix(,)
         0
     };
-    wchar_t command[PATH_CAP];
+    wchar_t command[PATH_CAP], quoted_status[PATH_CAP];
+    if(!ps_literal(quoted_status,PATH_CAP,update_status_path)) return;
     int n=swprintf(command,PATH_CAP,
-        L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Command \"& {\n%hs\n} %lu '%hs'\"",
-        ps,script,GetCurrentProcessId(),DOCK_VERSION);
+        L"\"%ls\" -NoLogo -NoProfile -NonInteractive -Command \"& {\n%hs\n} %lu '%hs' '%ls'\"",
+        ps,script,GetCurrentProcessId(),DOCK_VERSION,quoted_status);
     if(n<=0 || n>=PATH_CAP) return;
     STARTUPINFOW si={sizeof(si)};
     PROCESS_INFORMATION process;
@@ -946,7 +1016,7 @@ static void frontend_event(int event,void *unused) {
     if(event==EVENT_FINISHED_LOADING) request_poll();
     else if(event==EVENT_EXIT && !obs_exiting) {
         obs_exiting=true;
-        close_dock();
+        (void)close_dock();
         check_updates_on_exit();
     }
 }
@@ -959,7 +1029,7 @@ EXPORT const char *obs_module_author(void) { return "kiri3shka1337"; }
 static bool prepare_container(void *container) {
     /* A native container keeps the Win32 host below the dock in the HWND tree,
        so raising a tab cannot stack its background over the chat. */
-    minimum_size(container,0,CHAT_MIN_HEIGHT+58);
+    minimum_size(container,0,CHAT_MIN_HEIGHT+CONTROL_HEIGHT);
     return widget_winid(container)!=0;
 }
 EXPORT bool obs_module_load(void) {
@@ -996,6 +1066,7 @@ EXPORT bool obs_module_load(void) {
     wc.hCursor=LoadCursorW(NULL,IDC_ARROW); wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     if(!RegisterClassExW(&wc)) return false;
     load_config();
+    log_update_status();
     host=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"Chatterino+",
       WS_POPUP|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0,0,400,600,NULL,NULL,instance,NULL);
     if(!host) { UnregisterClassW(wc.lpszClassName,instance); return false; }
@@ -1021,7 +1092,16 @@ EXPORT bool obs_module_load(void) {
 }
 EXPORT void obs_module_unload(void) {
     if(remove_event) remove_event(frontend_event,NULL);
-    close_dock();
+    if(!close_dock() && IsWindow(host)) {
+        /* OBS owns final Qt teardown. Do not explicitly destroy a foreign child,
+         * and do not leave a window procedure pointing into an unloaded DLL. */
+        if(IsWindow(viewport) && viewport_proc_original)
+            SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc_original);
+        SetWindowLongPtrW(host,GWLP_WNDPROC,(LONG_PTR)DefWindowProcW);
+        SetClassLongPtrW(host,GCLP_WNDPROC,(LONG_PTR)DefWindowProcW);
+        release_process(&launched);
+        release_process(&retiring);
+    }
     UnregisterClassW(L"ChatterinoPlusDockHostV1",instance);
 }
 BOOL WINAPI DllMain(HINSTANCE dll,DWORD reason,LPVOID reserved) {

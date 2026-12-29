@@ -5,13 +5,64 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 static BOOL WINAPI enumerate_windows(WNDENUMPROC,LPARAM);
+static HWND WINAPI test_set_parent(HWND,HWND);
+static BOOL WINAPI test_cursor(POINT*);
+static HWND WINAPI test_hit(POINT);
+static HWND WINAPI test_foreground(void);
+static LRESULT WINAPI test_send_timeout(HWND,UINT,WPARAM,LPARAM,UINT,UINT,PDWORD_PTR);
 #define EnumWindows enumerate_windows
+#define SetParent test_set_parent
+#define GetCursorPos test_cursor
+#define WindowFromPoint test_hit
+#define GetForegroundWindow test_foreground
+#define SendMessageTimeoutW test_send_timeout
+/* Only spawn_chat may create a process here. Real launches use dock-lifetime.c. */
+#define CreateProcessW(...) (SetLastError(ERROR_ACCESS_DENIED),FALSE)
 #include "../src/chatterino-plus-dock.c"
+#undef CreateProcessW
 #undef EnumWindows
+#undef SetParent
+#undef GetCursorPos
+#undef WindowFromPoint
+#undef GetForegroundWindow
+#undef SendMessageTimeoutW
 #include <assert.h>
 #include <stdio.h>
 
+static char portable_dir[96];
+static char *portable_path(void *module,const char *file) {
+    assert(!module && !*file);
+    return _strdup(portable_dir);
+}
 static HANDLE close_after_search;
+static HWND reject_detach, reject_response, pointer_chat;
+static unsigned detach_attempts, focus_attempts;
+static HWND WINAPI test_set_parent(HWND window,HWND parent) {
+    if(window==reject_detach && parent!=viewport) {
+        detach_attempts++;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return SetParent(window,parent);
+}
+static BOOL WINAPI test_cursor(POINT *p) {
+    if(pointer_chat) { *p=(POINT){0,0}; return TRUE; }
+    return GetCursorPos(p);
+}
+static HWND WINAPI test_hit(POINT p) {
+    return pointer_chat?pointer_chat:WindowFromPoint(p);
+}
+static LRESULT WINAPI test_send_timeout(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT flags,UINT timeout,PDWORD_PTR result) {
+    if(w==reject_response && msg==WM_NULL) {
+        SetLastError(ERROR_TIMEOUT);
+        return 0;
+    }
+    return SendMessageTimeoutW(w,msg,wp,lp,flags,timeout,result);
+}
+static HWND WINAPI test_foreground(void) {
+    if(pointer_chat) { focus_attempts++; return NULL; }
+    return GetForegroundWindow();
+}
 static BOOL WINAPI enumerate_windows(WNDENUMPROC callback,LPARAM data) {
     BOOL result=EnumWindows(callback,data);
     if(callback==find_window && close_after_search) {
@@ -44,6 +95,13 @@ static HWND spawn_chat(wchar_t *desktop,bool background,PROCESS_INFORMATION *pi)
     return chat;
 }
 
+static PROCESS_INFORMATION test_owned(const PROCESS_INFORMATION *p) {
+    PROCESS_INFORMATION copy=*p;
+    HANDLE self=GetCurrentProcess();
+    assert(DuplicateHandle(self,p->hProcess,self,&copy.hProcess,0,FALSE,DUPLICATE_SAME_ACCESS));
+    assert(DuplicateHandle(self,p->hThread,self,&copy.hThread,0,FALSE,DUPLICATE_SAME_ACCESS));
+    return copy;
+}
 static void pump_until(bool attached, DWORD timeout) {
     ULONGLONG end=GetTickCount64()+timeout;
     while(embedded_valid()!=attached) {
@@ -57,13 +115,19 @@ static void pump_until(bool attached, DWORD timeout) {
 
 int main(int argc,char **argv) {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    wchar_t quoted[64];
+    assert(ps_literal(quoted,64,L"C:\\Users\\O'Neil\\update-status.txt"));
+    assert(!wcscmp(quoted,L"C:\\Users\\O''Neil\\update-status.txt"));
+    assert(!ps_literal(quoted,2,L"O'"));
     instance=GetModuleHandleW(NULL);
     if(argc>=2) {
         WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=DefWindowProcW,.lpszClassName=klass};
         assert(RegisterClassW(&wc));
         HWND chat=CreateWindowW(klass,L"",WS_OVERLAPPEDWINDOW,0,0,460,700,NULL,NULL,instance,NULL);
         /* The host may exit on a failed assertion, destroying the embedded HWND. */
-        assert(chat && SetTimer(NULL,0,8000,NULL));
+    UINT_PTR watchdog=SetTimer(NULL,0,8000,NULL);
+    assert(chat && watchdog);
+    assert(PostMessageW(chat,WM_TIMER,1,0)); /* Unrelated window timer. */
         HANDLE ready=OpenEventA(EVENT_MODIFY_STATE,FALSE,argv[1]);
         assert(ready && SetEvent(ready));
         CloseHandle(ready);
@@ -73,7 +137,7 @@ int main(int argc,char **argv) {
         while(argc==3 || IsWindow(chat)) {
             int result=GetMessageW(&msg,NULL,0,0);
             if(!result && ignore_quit) { ignore_quit=false; continue; }
-            if(result<=0 || msg.message==WM_TIMER) break;
+        if(result<=0 || (msg.message==WM_TIMER && !msg.hwnd && msg.wParam==watchdog)) break;
             if(msg.message==WM_APP+10) return 7;
             if(msg.message==WM_APP+11) return 0;
             if(msg.message==WM_APP+12) ignore_quit=true;
@@ -91,17 +155,31 @@ int main(int argc,char **argv) {
     swprintf(name,64,L"DockConnect%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,NULL,NULL,0,GENERIC_ALL,NULL);
     assert(desktop && SetThreadDesktop(desktop));
+    snprintf(portable_dir,sizeof(portable_dir),"./DockTest-%lu",GetCurrentProcessId());
+    assert(CreateDirectoryA(portable_dir,NULL));
+    get_config_path=portable_path;
+    obs_free=free;
+    load_config();
+    assert(config_file[1]==L':' && update_status_path[1]==L':' && auto_connect);
+    auto_connect=false;
+    assert(save_config());
+    auto_connect=true;
+    load_config();
+    assert(!auto_connect && DeleteFileW(config_file) && RemoveDirectoryA(portable_dir));
+    get_config_path=NULL; obs_free=NULL;
+    config_file[0]=update_status_path[0]=0;
     assert(GetModuleFileNameW(NULL,exe_path,PATH_CAP));
     PROCESS_INFORMATION pi;
     HWND chat=spawn_chat(name,false,&pi);
     DWORD pid=pi.dwProcessId;
     /* A hidden main window still belongs to a usable instance, unlike a leftover tooltip. */
     assert(has_chat_window(pid));
-    assert(executable_running(&wait_until) && !wait_until);
     WNDCLASSW wc={.hInstance=instance,.lpfnWndProc=host_proc,.lpszClassName=L"DockTestHost"};
     assert(RegisterClassW(&wc));
     assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
-    registered=auto_connect=true;
+    registered=auto_connect=attempted_start=true;
+    /* Model a process created by the dock, without sharing fixture handles. */
+    launched=test_owned(&pi);
     wait_until=GetTickCount64()+30000;
     poll();
     assert(timer_interval==900);
@@ -133,8 +211,13 @@ int main(int argc,char **argv) {
     assert(IsWindowVisible(status_label) && GetWindowTextW(status_label,status,128));
     assert(wcsstr(status,L"Настройки не сохранены"));
     SendMessageW(host,WM_COMMAND,ID_ATTACH,0);
-    assert(embedded==chat && !compact_mode && IsWindowVisible(status_label));
+    assert(GetModuleFileNameW(NULL,exe_path,PATH_CAP));
+    /* Detaching relinquishes ownership; an already-running window must stay independent. */
+    assert(!embedded && !launched.hProcess && !GetParent(chat) && !compact_mode && IsWindowVisible(status_label));
     assert(GetWindowTextW(status_label,status,128) && wcsstr(status,L"Настройки не сохранены"));
+    struct match independent={.hwnd=chat,.pid=pid};
+    LONG_PTR style_before=GetWindowLongPtrW(chat,GWL_STYLE);
+    assert(!dock_window(&independent) && !GetParent(chat) && GetWindowLongPtrW(chat,GWL_STYLE)==style_before);
     CloseHandle(lock);
     SendMessageW(host,WM_COMMAND,ID_DETACH,0);
     assert(!auto_connect && GetPrivateProfileIntW(L"Dock",L"AutoConnect",2,config_file)==0);
@@ -151,19 +234,16 @@ int main(int argc,char **argv) {
     poll();
     assert(!embedded);
     ShowWindow(host,SW_SHOWNOACTIVATE);
-    pump_until(true,600);
-    assert(embedded==chat && GetParent(chat)==viewport);
+    poll();
+    assert(!embedded && independent_pid==pid && !GetParent(chat) && IsWindowVisible(chat));
+    assert(timer_interval==IDLE_INTERVAL);
+    assert(GetWindowTextW(status_label,status,128) && wcsstr(status,L"повторного запуска"));
     close_dock();
     assert(!timer_interval);
     assert(!GetParent(chat) && !host && !config_file[0] && !show_hook);
     ShowWindowAsync(chat,SW_HIDE);
     SetWindowLongPtrW(chat,GWL_EXSTYLE,GetWindowLongPtrW(chat,GWL_EXSTYLE)|WS_EX_TOOLWINDOW);
     assert(!has_chat_window(pid));
-    /* A windowless helper gets one short grace period, even if it stays alive. */
-    assert(executable_running(&wait_until));
-    assert(wait_until>GetTickCount64() && wait_until<=GetTickCount64()+900);
-    wait_until=GetTickCount64(); /* Simulate poll() reaching the deadline. */
-    assert(!executable_running(&wait_until));
     PostMessageW(chat,WM_CLOSE,0,0);
     assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
     CloseHandle(pi.hThread);
@@ -205,7 +285,9 @@ int main(int argc,char **argv) {
         if(i==EARLY_EXIT) wait_until=GetTickCount64()+30000;
         else if(i!=LATE_WINDOW) {
             poll();
-            assert(embedded==chat && embedded_pid==pid);
+            if(i==EXISTING) {
+                assert(!embedded && !GetParent(chat) && IsWindowVisible(chat) && independent_pid==pid);
+            } else assert(embedded==chat && embedded_pid==pid);
         }
         HANDLE child=OpenProcess(SYNCHRONIZE,FALSE,pid);
         assert(child);
@@ -234,10 +316,13 @@ int main(int argc,char **argv) {
                     ShowWindow(second,SW_SHOWNOACTIVATE);
                     if(i==DETACH_GONE) SendMessageW(host,WM_COMMAND,ID_DETACH,0);
                     SendMessageW(host,WM_COMMAND,ID_ATTACH,0);
+                    assert(GetModuleFileNameW(NULL,exe_path,PATH_CAP));
+                    poll();
                     if(i==TRAY) {
                         assert(!embedded && launched.dwProcessId==pid && IsWindow(second));
                     } else {
-                        assert(embedded==second && embedded_pid==other.dwProcessId && !launched.hProcess);
+                        assert(!embedded && !GetParent(second) && IsWindowVisible(second) && !launched.hProcess);
+                        assert(independent_pid==other.dwProcessId);
                         assert(WaitForSingleObject(child,500)==(i==SLOW_QUIT?WAIT_TIMEOUT:WAIT_OBJECT_0));
                     }
                 }
@@ -263,5 +348,44 @@ int main(int argc,char **argv) {
         assert(!launched.hProcess && !launched.hThread && !timer_interval);
         CloseHandle(child);
     }
-    puts("PASS: show, detach, multiple processes, recovery, early exit, idle, reconnect, slow quit and tray");
+    /* A dock-owned window must not be explicitly destroyed on failed unload detach. */
+    chat=spawn_chat(name,false,&pi);
+    pid=pi.dwProcessId;
+    assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,360,600,NULL,NULL,instance,NULL));
+    registered=attempted_start=auto_connect=true;
+    stopping=obs_exiting=false;
+    wait_until=retry_after=0;
+    launched=test_owned(&pi);
+    ShowWindow(chat,SW_SHOWNOACTIVATE);
+    poll();
+    assert(embedded==chat && owned_chat_pid(pid));
+    /* Mock the pointer over the chat and observe calls to focus_chat's foreground check.
+     * Returning from Alt+Tab must not focus it, whereas a real button event queues focus. */
+    pointer_chat=chat;
+    focus_event(activation_hook,EVENT_SYSTEM_FOREGROUND,host,0,0,0,0);
+    assert(!focus_attempts);
+    SendMessageW(viewport,WM_PARENTNOTIFY,WM_LBUTTONDOWN,0);
+    assert(!focus_attempts);
+    MSG focus_msg;
+    assert(PeekMessageW(&focus_msg,host,WM_APP+2,WM_APP+2,PM_REMOVE));
+    DispatchMessageW(&focus_msg);
+    assert(focus_attempts==1);
+    pointer_chat=NULL;
+    reject_detach=chat;
+    obs_exiting=false;
+    close_dock();
+    assert(IsWindow(host) && IsWindow(chat) && embedded==chat && GetParent(chat)==viewport);
+    assert(detach_attempts==2);
+    reject_detach=NULL;
+    reject_response=chat;
+    close_dock();
+    assert(IsWindow(host) && IsWindow(chat) && embedded==chat && GetParent(chat)==viewport);
+    reject_response=NULL;
+    close_dock();
+    assert(!host && IsWindow(chat) && !GetParent(chat));
+    assert(PostMessageW(chat,WM_CLOSE,0,0));
+    assert(WaitForSingleObject(pi.hProcess,2000)==WAIT_OBJECT_0);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    puts("PASS: owned launch, independent windows, detach, multiple processes, recovery, early exit, idle, reconnect, slow quit, tray, safe shutdown and click focus");
 }

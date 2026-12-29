@@ -99,9 +99,16 @@ try {
     } finally { $archiveStream.Dispose() }
     if((Get-FileHash $dll).Hash -ne $expected){throw 'Installed DLL does not match release'}
     $saved=Get-ChildItem "$root\chatterino-plus-dock-backups" -Recurse -Filter 'manifest.json'
-    if(@($saved).Count -ne 1 -or [IO.File]::ReadAllText($saved.FullName) -ne $old -or
-       [IO.File]::ReadAllText($saved.Directory.Parent.FullName+'\chatterino-plus-dock.dll') -ne 'old DLL'){
-        throw 'Missing backup of the previous version'
+    # Both the failed and the successful transaction preserve complete old pairs.
+    if(@($saved).Count -ne 2){throw 'Missing full backups'}
+    foreach($entry in $saved){
+        if([IO.File]::ReadAllText($entry.FullName) -ne $old -or
+           [IO.File]::ReadAllText($entry.Directory.Parent.FullName+'\chatterino-plus-dock.dll') -ne 'old DLL'){
+            throw 'Invalid backup of the previous version'
+        }
+    }
+    if(Test-Path -LiteralPath "$root\chatterino-plus-dock-backups\pending.json"){
+        throw 'Completed update left a recovery journal'
     }
     if(@(Get-ChildItem -LiteralPath $dir -File -Recurse).Count -ne 2){throw 'Unexpected installed files'}
     if(Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object Extension -in '.zip','.tmp'){

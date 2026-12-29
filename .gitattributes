@@ -1,0 +1,2 @@
+# The DLL embeds this script byte for byte.
+/src/update.ps1 text eol=lf

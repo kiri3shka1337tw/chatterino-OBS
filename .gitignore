@@ -1,0 +1,6 @@
+/chatterino-plus-dock-*-release.zip
+/plugin/chatterino-plus-dock/*.dll
+/plugin/chatterino-plus-dock/*.lib
+/tests/*.exe
+/tests/*.pdb
+/tests/*.lib
