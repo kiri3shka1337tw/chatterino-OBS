@@ -140,10 +140,13 @@ static bool get_process_path(DWORD pid,wchar_t *out) {
     DWORD count=PATH_CAP; BOOL ok=QueryFullProcessImageNameW(p,0,out,&count);
     CloseHandle(p); return ok!=0;
 }
-static void save_config(void) {
-    if(!config_file[0]) return;
-    WritePrivateProfileStringW(L"Dock",L"Executable",exe_path,config_file);
-    WritePrivateProfileStringW(L"Dock",L"AutoConnect",auto_connect?L"1":L"0",config_file);
+static bool save_config(void) {
+    if(!config_file[0] && !get_config_path) return true;
+    if(config_file[0] && WritePrivateProfileStringW(L"Dock",L"Executable",exe_path,config_file) &&
+       WritePrivateProfileStringW(L"Dock",L"AutoConnect",auto_connect?L"1":L"0",config_file)) return true;
+    log_message("Could not save dock settings. Check write access to dock.ini.");
+    set_status(L"Настройки не сохранены. Проверьте доступ к dock.ini");
+    return false;
 }
 static void load_config(void) {
     if(!get_config_path || !obs_free) return;
@@ -154,7 +157,8 @@ static void load_config(void) {
     obs_free(dir);
     if(n<=1 || n>=PATH_CAP-32) return;
     for(wchar_t *p=wide;*p;p++) if(*p==L'/') *p=L'\\';
-    SHCreateDirectoryExW(NULL,wide,NULL);
+    int err=SHCreateDirectoryExW(NULL,wide,NULL);
+    if(err!=ERROR_SUCCESS && err!=ERROR_ALREADY_EXISTS) return;
     swprintf(config_file,PATH_CAP,L"%ls%lsdock.ini",wide,
       (wide[wcslen(wide)-1]==L'\\')?L"":L"\\");
     /* Start new INI files in UTF-16LE so paths with Cyrillic survive. */
@@ -496,9 +500,6 @@ static bool dock_window(const struct match *m) {
         return false;
     }
     ShowWindowAsync(w,SW_SHOW);
-    compact_mode=true;
-    layout();
-    refresh_title(true);
     /* Never persist an arbitrary process path discovered by enumeration. */
     if(!exe_path[0]) {
         wchar_t actual[PATH_CAP];
@@ -506,7 +507,10 @@ static bool dock_window(const struct match *m) {
     }
     auto_connect=true; attempted_start=true;
     wait_until=retry_after=0;
-    save_config(); set_status(L"Chatterino+ подключён");
+    compact_mode=save_config();
+    if(compact_mode) set_status(L"Chatterino+ подключён");
+    layout();
+    refresh_title(true);
     log_message("Attached chat window at dock size.");
     return true;
 }
@@ -732,8 +736,9 @@ static void pick_exe(void) {
         release_process(&launched);
         wcscpy(exe_path,name);
         retry_after=restart_after=0;
-        auto_connect=true; attempted_start=false; wait_until=0; save_config();
+        auto_connect=true; attempted_start=false; wait_until=0;
         poll();
+        if(!embedded_valid()) save_config();
     }
 }
 static HWND child(const wchar_t *klass,const wchar_t *label,DWORD style,int id) {
@@ -817,7 +822,8 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         attach_button=child(L"BUTTON",L"Подключить",BS_PUSHBUTTON,ID_ATTACH);
         pick_button=child(L"BUTTON",L"Выбрать EXE",BS_PUSHBUTTON,ID_PICK);
         detach_button=child(L"BUTTON",L"Отсоединить",BS_PUSHBUTTON,ID_DETACH);
-        status_label=child(L"STATIC",L"Ожидание Chatterino+",SS_LEFT|SS_NOPREFIX,0);
+        status_label=child(L"STATIC",get_config_path && !config_file[0]?
+            L"Нет доступа к настройкам дока":L"Ожидание Chatterino+",SS_LEFT|SS_NOPREFIX,0);
         viewport=child(L"STATIC",L"",WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0);
         if(viewport)
             viewport_proc_original=(WNDPROC)SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc);
@@ -860,7 +866,9 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             retire_windowless_chat();
             if(launched.hProcess) { poll(); return 0; }
             auto_connect=true; attempted_start=false; wait_until=retry_after=restart_after=0;
-            save_config(); poll(); return 0;
+            poll();
+            if(!embedded_valid()) save_config();
+            return 0;
         case ID_TOGGLE:
             compact_mode=false; layout(); return 0;
         case ID_PICK: pick_exe(); return 0;
@@ -869,7 +877,8 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             retire_windowless_chat();
             if(restore_external()) {
                 release_process(&launched);
-                auto_connect=false; save_config(); set_status(L"Chatterino+ отсоединён");
+                auto_connect=false;
+                if(save_config()) set_status(L"Chatterino+ отсоединён");
                 update_timer();
                 layout();
             }
