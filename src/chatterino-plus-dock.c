@@ -80,7 +80,7 @@ static HWND original_parent;
 static WINDOWPLACEMENT original_placement;
 static wchar_t exe_path[PATH_CAP], config_file[PATH_CAP];
 static DWORD embedded_pid;
-static PROCESS_INFORMATION launched;
+static PROCESS_INFORMATION launched, retiring;
 static HWINEVENTHOOK show_hook, move_hook, location_hook, activation_hook;
 static UINT timer_interval;
 static ULONGLONG wait_until;
@@ -205,7 +205,7 @@ static void update_timer(void) {
     if(registered && !stopping && auto_connect && IsWindow(host)) {
         if(!dock_awake()) ms=IDLE_INTERVAL;
         else if(embedded_valid()) ms=5000;
-        else if(show_hook && attempted_start && !wait_until && !retry_after && !launched.hProcess)
+        else if(show_hook && attempted_start && !wait_until && !retry_after)
             ms=IDLE_INTERVAL;
         else ms=900;
     }
@@ -214,11 +214,11 @@ static void update_timer(void) {
     else if(!SetTimer(host,ID_TIMER,ms,NULL)) return;
     timer_interval=ms;
 }
-static void release_launch(void) {
-    if(launched.hProcess) {
-        CloseHandle(launched.hThread);
-        CloseHandle(launched.hProcess);
-        launched=(PROCESS_INFORMATION){0};
+static void release_process(PROCESS_INFORMATION *p) {
+    if(p->hProcess) {
+        CloseHandle(p->hThread);
+        CloseHandle(p->hProcess);
+        *p=(PROCESS_INFORMATION){0};
     }
 }
 static bool chat_bounds(RECT *r) {
@@ -533,8 +533,35 @@ static bool has_chat_window(DWORD pid) {
     struct match m={.pid=pid};
     return !EnumWindows(check_chat_tree,(LPARAM)&m);
 }
+static void quit_windowless(const PROCESS_INFORMATION *p,DWORD timeout) {
+    if(WaitForSingleObject(p->hProcess,0)!=WAIT_TIMEOUT ||
+       WaitForSingleObject(p->hThread,0)!=WAIT_TIMEOUT || has_chat_window(p->dwProcessId)) return;
+    if(!PostThreadMessageW(p->dwThreadId,WM_QUIT,0,0) ||
+       (timeout && WaitForSingleObject(p->hProcess,timeout)!=WAIT_OBJECT_0))
+        log_message("Chat has not exited yet; no forced termination.");
+}
+static void retire_windowless_chat(void) {
+    if(embedded_valid() || !launched.hProcess) return;
+    if(WaitForSingleObject(launched.hProcess,0)==WAIT_OBJECT_0) {
+        release_process(&launched);
+        return;
+    }
+    if(wait_until>GetTickCount64() || has_chat_window(launched.dwProcessId)) return;
+    /* A delayed quit must not bind the next window search to the old PID. */
+    if(retiring.hProcess) {
+        if(WaitForSingleObject(retiring.hProcess,0)!=WAIT_OBJECT_0) return;
+        release_process(&retiring);
+    }
+    retiring=launched;
+    launched=(PROCESS_INFORMATION){0};
+    quit_windowless(&retiring,0);
+}
 static void close_embedded_chat(void) {
     stop_tracking();
+    if(retiring.hProcess) {
+        quit_windowless(&retiring,300);
+        release_process(&retiring);
+    }
     if(!launched.hProcess) {
         restore_external();
         return;
@@ -558,14 +585,10 @@ static void close_embedded_chat(void) {
         }
         /* Qt may have lost its last window before OBS even started closing. */
         if((!thread || thread==launched.dwThreadId) &&
-           WaitForSingleObject(launched.hProcess,w?300:0)==WAIT_TIMEOUT &&
-           !has_chat_window(launched.dwProcessId) && WaitForSingleObject(launched.hThread,0)==WAIT_TIMEOUT) {
-            if(!PostThreadMessageW(launched.dwThreadId,WM_QUIT,0,0) ||
-               WaitForSingleObject(launched.hProcess,300)!=WAIT_OBJECT_0)
-                log_message("Chat has not exited yet; no forced termination.");
-        }
+           WaitForSingleObject(launched.hProcess,w?300:0)==WAIT_TIMEOUT)
+            quit_windowless(&launched,300);
     }
-    release_launch();
+    release_process(&launched);
     embedded=NULL; embedded_pid=0; compact_mode=false;
 }
 static bool recently_started(DWORD pid) {
@@ -606,7 +629,7 @@ static void start_executable(void) {
         set_status(L"Ожидание окна Chatterino+");
         return;
     }
-    release_launch();
+    release_process(&launched);
     if(!valid_file(exe_path) && !installed_path(exe_path,NULL)) {
         exe_path[0]=0;
         set_status(L"Укажите EXE Chatterino+");
@@ -629,9 +652,11 @@ static void start_executable(void) {
 }
 static void check_chat(void) {
     if(stopping || !auto_connect) return;
+    if(retiring.hProcess && WaitForSingleObject(retiring.hProcess,0)==WAIT_OBJECT_0)
+        release_process(&retiring);
     if(embedded && !embedded_valid()) {
         stop_tracking();
-        embedded=NULL; embedded_pid=0; attempted_start=true;
+        embedded=NULL; embedded_pid=0;
         compact_mode=false;
         layout();
         set_status(L"Ожидание окна Chatterino+");
@@ -639,7 +664,7 @@ static void check_chat(void) {
     if(!embedded && launched.hProcess && WaitForSingleObject(launched.hProcess,0)==WAIT_OBJECT_0) {
         DWORD code=0;
         GetExitCodeProcess(launched.hProcess,&code);
-        release_launch();
+        release_process(&launched);
         if(code && GetTickCount64()>=restart_after) {
             attempted_start=false;
             wait_until=0;
@@ -661,7 +686,7 @@ static void check_chat(void) {
         fit_chat();
         refresh_title(false);
         if(GetParent(embedded)!=viewport && restore_external()) {
-            release_launch();
+            release_process(&launched);
             retry_after=GetTickCount64()+900;
             set_status(L"Окно отсоединено приложением"); layout();
         }
@@ -702,8 +727,9 @@ static void pick_exe(void) {
     ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
     if(GetOpenFileNameW(&ofn)) {
         if(!valid_file(name)) { set_status(L"Выберите chatterino.exe"); return; }
+        retire_windowless_chat();
         if(!restore_external()) return;
-        release_launch();
+        release_process(&launched);
         wcscpy(exe_path,name);
         retry_after=restart_after=0;
         auto_connect=true; attempted_start=false; wait_until=0; save_config();
@@ -831,6 +857,8 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         if(HIWORD(wp)==BN_CLICKED) { switch(LOWORD(wp)) {
         case ID_ATTACH:
             if(embedded_valid()) { compact_mode=true; layout(); return 0; }
+            retire_windowless_chat();
+            if(launched.hProcess) { poll(); return 0; }
             auto_connect=true; attempted_start=false; wait_until=retry_after=restart_after=0;
             save_config(); poll(); return 0;
         case ID_TOGGLE:
@@ -838,8 +866,9 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         case ID_PICK: pick_exe(); return 0;
         case ID_DETACH:
             compact_mode=false; layout();
+            retire_windowless_chat();
             if(restore_external()) {
-                release_launch();
+                release_process(&launched);
                 auto_connect=false; save_config(); set_status(L"Chatterino+ отсоединён");
                 update_timer();
                 layout();
@@ -853,7 +882,7 @@ static LRESULT CALLBACK host_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         KillTimer(w,ID_TIMER);
         timer_interval=0;
         if(obs_exiting) close_embedded_chat();
-        else { restore_external(); release_launch(); }
+        else { restore_external(); release_process(&launched); release_process(&retiring); }
         if(IsWindow(viewport) && viewport_proc_original)
             SetWindowLongPtrW(viewport,GWLP_WNDPROC,(LONG_PTR)viewport_proc_original);
         viewport_proc_original=NULL;
@@ -868,7 +897,8 @@ static void close_dock(void) {
     timer_interval=0;
     if(obs_exiting) close_embedded_chat();
     else if(IsWindow(host)) restore_external();
-    release_launch();
+    release_process(&launched);
+    release_process(&retiring);
     if(registered && remove_dock) { registered=false; remove_dock(ID_DOCK); }
     if(IsWindow(host)) DestroyWindow(host);
 }

@@ -69,9 +69,19 @@ int main(int argc,char **argv) {
         CloseHandle(ready);
         MSG msg;
         /* In the exit test the GUI loop outlives the window, as it can in Qt. */
-        while((argc==3 || IsWindow(chat)) && GetMessageW(&msg,NULL,0,0)>0 && msg.message!=WM_TIMER) {
+        bool ignore_quit=false;
+        while(argc==3 || IsWindow(chat)) {
+            int result=GetMessageW(&msg,NULL,0,0);
+            if(!result && ignore_quit) { ignore_quit=false; continue; }
+            if(result<=0 || msg.message==WM_TIMER) break;
             if(msg.message==WM_APP+10) return 7;
             if(msg.message==WM_APP+11) return 0;
+            if(msg.message==WM_APP+12) ignore_quit=true;
+            if(msg.message==WM_APP+13) {
+                wc.lpszClassName=L"TestTrayIconMessageWindow";
+                assert(RegisterClassW(&wc));
+                assert(CreateWindowW(wc.lpszClassName,L"",WS_POPUP,0,0,0,0,NULL,NULL,instance,NULL));
+            }
             DispatchMessageW(&msg);
         }
         return 0;
@@ -142,7 +152,7 @@ int main(int argc,char **argv) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     enum { CRASH, SECOND_CRASH, EXIT_DOCKED, TWO_CHATS, EARLY_EXIT, LATE_WINDOW,
-           WINDOW_GONE, EXISTING, DETACHED, CLOSED, VANISHED };
+           WINDOW_GONE, RECONNECT, DETACH_GONE, SLOW_QUIT, TRAY, EXISTING, DETACHED, CLOSED, VANISHED };
     for(int i=CRASH;i<=VANISHED;i++) {
         chat=spawn_chat(name,i!=VANISHED,&pi);
         pid=pi.dwProcessId;
@@ -194,19 +204,38 @@ int main(int argc,char **argv) {
             } else assert(attempted_start==(i==SECOND_CRASH) && restart_after>GetTickCount64());
             close_dock();
         } else {
-            if(i==WINDOW_GONE) {
+            if(i>=WINDOW_GONE && i<=TRAY) {
+                if(i==SLOW_QUIT) assert(PostMessageW(chat,WM_APP+12,0,0));
+                if(i==TRAY) assert(PostMessageW(chat,WM_APP+13,0,0));
                 assert(PostMessageW(chat,WM_CLOSE,0,0));
                 pump_until(false,1000);
                 poll();
                 assert(!embedded && WaitForSingleObject(child,0)==WAIT_TIMEOUT);
+                assert(timer_interval==30000 && show_hook && has_chat_window(pid)==(i==TRAY));
+                if(i!=WINDOW_GONE) {
+                    second=spawn_chat(name,false,&other);
+                    ShowWindow(second,SW_SHOWNOACTIVATE);
+                    if(i==DETACH_GONE) SendMessageW(host,WM_COMMAND,ID_DETACH,0);
+                    SendMessageW(host,WM_COMMAND,ID_ATTACH,0);
+                    if(i==TRAY) {
+                        assert(!embedded && launched.dwProcessId==pid && IsWindow(second));
+                    } else {
+                        assert(embedded==second && embedded_pid==other.dwProcessId && !launched.hProcess);
+                        assert(WaitForSingleObject(child,500)==(i==SLOW_QUIT?WAIT_TIMEOUT:WAIT_OBJECT_0));
+                    }
+                }
             }
             if(i==DETACHED) SendMessageW(host,WM_COMMAND,ID_DETACH,0);
             frontend_event(EVENT_EXIT,NULL);
-            if(i==TWO_CHATS) {
+            if(second) {
                 assert(IsWindow(second) && !GetParent(second) && PostMessageW(second,WM_CLOSE,0,0));
                 assert(WaitForSingleObject(other.hProcess,1500)==WAIT_OBJECT_0);
                 CloseHandle(other.hProcess);
                 CloseHandle(other.hThread);
+            }
+            if(i==TRAY) {
+                assert(WaitForSingleObject(child,0)==WAIT_TIMEOUT);
+                assert(PostThreadMessageW(pi.dwThreadId,WM_QUIT,0,0));
             }
             if(i==EXISTING || i==DETACHED) {
                 assert(IsWindow(chat) && !GetParent(chat) && PostThreadMessageW(pi.dwThreadId,WM_QUIT,0,0));
@@ -217,5 +246,5 @@ int main(int argc,char **argv) {
         assert(!launched.hProcess && !launched.hThread && !timer_interval);
         CloseHandle(child);
     }
-    puts("PASS: show, detach, two processes, crash recovery, early exit, lost window and external chat");
+    puts("PASS: show, detach, multiple processes, recovery, early exit, idle, reconnect, slow quit and tray");
 }
